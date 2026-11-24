@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let directory = args
         .next()
-        .ok_or("usage: plan <firefly-product-dir> [gp80-product-dir]")?;
+        .ok_or("usage: plan <firefly-product-dir> [gp80-or-gr80-product-dir]")?;
     let description = Description::from_product_dir(directory)?;
     let tool = args.next();
     if args.next().is_some() {
@@ -16,7 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (arm, limits) = if let Some(tool) = tool {
         let mut arm = ArmModel::new(description)?;
-        arm.set_tool(Some(ToolModel::gp80(tool, Isometry3::identity(), 0.0)?));
+        arm.set_tool(Some(ToolModel::closed_gripper(
+            tool,
+            Isometry3::identity(),
+        )?));
         let limits = vec![
             AxisLimits {
                 velocity: 0.5,

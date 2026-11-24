@@ -301,13 +301,19 @@ impl Servo<'_> {
         if self.bare_flange_only && tool.is_some() {
             return Err(invalid("use a loaded-arm calibration to mount a tool"));
         }
-        if self.model.tool().is_some_and(|t| t.gp80_joint().is_ok())
+        if self
+            .model
+            .tool()
+            .and_then(ToolModel::gripper_kind)
+            .is_some()
             && self.hardware.config.tool.and_then(|n| n.encoder).is_some()
             && self
                 .tool_status()?
                 .is_some_and(|s| s.logic != Some(MeowMotorLogic::Disabled))
         {
-            return Err(invalid("disable the GP80 before removing or replacing it"));
+            return Err(invalid(
+                "disable the gripper before removing or replacing it",
+            ));
         }
         if let Some(t) = &mut tool
             && let Some(positions) = self.hardware.tool_feedback(t)?

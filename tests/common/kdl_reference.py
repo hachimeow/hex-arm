@@ -1,4 +1,4 @@
-"""Independent FK and gravity samples for the Firefly Y6 and its optional GP80."""
+"""Independent FK and gravity samples for the Firefly Y6 with a GP80 or GR80."""
 import math
 from pathlib import Path
 import sys
@@ -44,21 +44,23 @@ def links(robot):
     return {link.get("name"): link for link in robot.findall("link")}
 
 
-def reference_chain(arm, gripper, width, loaded):
+def reference_chain(arm, gripper, position, loaded):
     chain = kdl.Chain()
     arm_links = links(arm)
     for joint in arm.findall("joint"):
         chain.addSegment(segment(joint, arm_links))
-    if width < 0:
+    if position < 0:
         return chain
 
     tool_links = links(gripper)
     frames = {"base_link": kdl.Frame()}
+    driver, = [j.get("name") for j in gripper.findall("joint")
+               if j.get("type") != "fixed" and j.find("mimic") is None]
     for joint in gripper.findall("joint"):
-        q = width / 2
+        q = position
         mimic = joint.find("mimic")
         if mimic is not None:
-            assert mimic.get("joint") == "finger_joint1"
+            assert mimic.get("joint") == driver
             q = q * float(mimic.get("multiplier", 1)) + float(mimic.get("offset", 0))
         parent = joint.find("parent").get("link")
         child = joint.find("child").get("link")
@@ -74,17 +76,19 @@ def reference_chain(arm, gripper, width, loaded):
     return chain
 
 
-def main(products):
+def main(products, model):
     arm = ET.parse(products / "firefly_y6/urdf/xpkg_urdf_firefly_y6.urdf").getroot()
-    gripper = ET.parse(products / "gp80/urdf/gp80.urdf").getroot()
+    gripper = ET.parse(products / model / "urdf" / f"{model}.urdf").getroot()
     bounds = [(float(j.find("limit").get("lower")), float(j.find("limit").get("upper")))
               for j in arm.findall("joint")]
     standard = [0, 0, -9.80665]
     tilted = [1.4, -2, -9.4]
-    for width, gravity, loaded in [(-1, standard, False), (0, standard, False),
-                                   (0.038, tilted, False), (0.0765, tilted, True),
-                                   (-1, standard, False)]:
-        chain = reference_chain(arm, gripper, width, loaded)
+    middle, opened = {"gp80": (0.038, 0.0765), "gr80": (0.3, 0.6)}[model]
+    for opening, gravity, loaded in [(-1, standard, False), (0, standard, False),
+                                     (middle, tilted, False), (opened, tilted, True),
+                                     (-1, standard, False)]:
+        position = opening / 2 if model == "gp80" else opening
+        chain = reference_chain(arm, gripper, position, loaded)
         fk = kdl.ChainFkSolverPos_recursive(chain)
         dynamics = kdl.ChainDynParam(chain, kdl.Vector(*gravity))
         for sample in range(64):
@@ -95,8 +99,8 @@ def main(products):
             tcp = kdl.Frame()
             assert fk.JntToCart(q, tcp) == 0
             assert dynamics.JntToGravity(q, torque) == 0
-            print(width, *gravity, int(loaded), *q, *tcp.p, *tcp.M.GetQuaternion(), *torque)
+            print(opening, *gravity, int(loaded), *q, *tcp.p, *tcp.M.GetQuaternion(), *torque)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "gp80")

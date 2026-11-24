@@ -41,6 +41,11 @@ pub enum Error {
         width_m: f64,
         timeout: std::time::Duration,
     },
+    #[error("GR80 did not settle at {angle_rad:.6} rad within {timeout:?}")]
+    Gr80Timeout {
+        angle_rad: f64,
+        timeout: std::time::Duration,
+    },
     #[error(transparent)]
     Motor(#[from] hex_motor::Error),
     #[error(transparent)]

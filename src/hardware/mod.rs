@@ -2,7 +2,7 @@
 //! are requested explicitly through the arm and gripper control interfaces.
 pub mod firefly_y6_bare;
 mod gripper;
-pub use gripper::{GripperLimits, GripperState, GripperTarget};
+pub use gripper::{Gr80Limits, Gr80State, Gr80Target, GripperLimits, GripperState, GripperTarget};
 mod servo;
 use crate::{Error, Result, invalid};
 use can_transport::{CanBus, CanFrame};
@@ -169,8 +169,8 @@ impl ArmBus {
             .measurements
             .position
             .ok_or_else(|| node_error(node.node_id, "missing tool encoder feedback"))?;
-        let q = if tool.is_gp80() {
-            encoder.gp80_position(rev, tool.gp80_joint()?, node.node_id)?
+        let q = if let Some(kind) = tool.gripper_kind() {
+            encoder.gripper_position(rev, tool.gripper_joint(kind)?, node.node_id)?
         } else {
             let q = encoder
                 .units_per_rev

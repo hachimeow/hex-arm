@@ -635,6 +635,131 @@ async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
 }
 
 #[tokio::test]
+async fn gr80_controls_the_rotary_jaw_in_radians() {
+    use hex_arm::hardware::{Gr80Limits, Gr80Target, GripperLimits, GripperTarget, ToolEncoder};
+    use hex_arm::{Description, Error, Isometry3, ToolModel};
+    let xml = r#"<robot name="gr80"><link name="root"/><link name="jaw"/>
+      <joint name="jaw_joint1" type="revolute"><parent link="root"/><child link="jaw"/>
+      <axis xyz="0 1 0"/><limit lower="0" upper="0.6" velocity="3" effort="10"/></joint></robot>"#;
+    let tool = |xml: &str| {
+        ToolModel::new(
+            Description::from_urdf(xml, "root", "jaw").unwrap(),
+            Isometry3::identity(),
+            &[0.0],
+        )
+        .unwrap()
+    };
+    let period = Duration::from_millis(4);
+    let bus = Bus::new();
+    let mut cfg = config();
+    cfg.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
+        joint_index: 0,
+        units_per_rev: -2.0,
+        offset: 0.2,
+    });
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut arm = common::arm();
+    arm.set_tool(Some(tool(xml)));
+    let mut servo = hw.enable_hold(arm, axes()).await.unwrap();
+    assert_eq!(servo.model().tool().unwrap().positions(), &[0.2]);
+    assert_eq!(servo.gr80_state().unwrap().angle_rad, 0.2);
+    assert!(servo.gripper_state().is_err());
+    assert!(
+        servo
+            .set_tool(Some(tool(&xml.replace("revolute", "prismatic"))))
+            .is_err()
+    );
+    assert!(
+        servo
+            .set_tool(Some(tool(&xml.replace("jaw_joint1", "gear_joint"))))
+            .is_err()
+    );
+    bus.plant.lock().unwrap().velocity[2] = 0.125;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!((servo.gr80_state().unwrap().velocity_rad_s.unwrap() + 0.25).abs() < 1e-4);
+    bus.plant.lock().unwrap().velocity[2] = 0.;
+
+    let limits = Gr80Limits {
+        speed_rad_s: 4.,
+        acceleration_rad_s2: 2.,
+        max_torque_permille: 120,
+    };
+    let before = bus.plant.lock().unwrap().tx.len();
+    let gp80_limits = GripperLimits {
+        width_speed_m_s: 0.01,
+        width_acceleration_m_s2: 0.02,
+        max_torque_permille: 120,
+    };
+    assert!(
+        servo
+            .command_gripper(GripperTarget::Width(0.03), gp80_limits, period)
+            .await
+            .is_err()
+    );
+    for angle in [-0.01, 0.61, f64::NAN] {
+        assert!(
+            servo
+                .command_gr80(Gr80Target::Angle(angle), limits, period)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(bus.plant.lock().unwrap().tx.len(), before);
+    let open = servo
+        .command_gr80(Gr80Target::Open, limits, period)
+        .await
+        .unwrap();
+    assert_eq!(open, 0.6);
+    {
+        let plant = bus.plant.lock().unwrap();
+        assert_eq!(plant.mode, [4, 4, 1]);
+        assert_eq!(plant.od[&(15, 0x4572, 0)], 120u16.to_le_bytes());
+        assert_eq!(plant.od[&(15, 0x4581, 0)], 1.5f32.to_le_bytes()); // 3 rad/s / 2 rad/rev
+        assert_eq!(plant.od[&(15, 0x4583, 0)], 1f32.to_le_bytes());
+        assert_eq!(plant.od[&(15, 0x4584, 0)], 1f32.to_le_bytes());
+        let raw = ((open - 0.2) / -2.0 * 16777216.).round() as i32;
+        assert_eq!(plant.od[&(15, 0x457a, 0)], raw.to_le_bytes());
+    }
+    assert!(matches!(
+        servo.wait_gr80(open, 1e-5, 1e-3, period, Duration::from_millis(30)).await,
+        Err(Error::Gr80Timeout { angle_rad, .. }) if angle_rad == open
+    ));
+    assert!(servo.set_tool(None).is_err());
+    bus.plant.lock().unwrap().track_gripper = true;
+    for (target, expected) in [
+        (Gr80Target::Open, 0.6),
+        (Gr80Target::Angle(0.35), 0.35),
+        (Gr80Target::Closed, 0.),
+    ] {
+        let angle = servo.command_gr80(target, limits, period).await.unwrap();
+        assert_eq!(angle, expected);
+        let state = servo
+            .wait_gr80(angle, 1e-5, 1e-3, period, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!((state.angle_rad - angle).abs() < 1e-5);
+        assert!((servo.model().tool().unwrap().positions()[0] - angle).abs() < 1e-5);
+    }
+    servo.disable_gripper(period).await.unwrap();
+    bus.plant.lock().unwrap().rev[2] = 1.;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(matches!(
+        servo.gr80_state(),
+        Err(Error::Node { node: 15, .. })
+    ));
+    assert!(matches!(
+        servo.tick().await,
+        Err(Error::Node { node: 15, .. })
+    ));
+    servo.set_tool(None).unwrap();
+    assert!(servo.tick().await.is_ok());
+    assert_eq!(bus.plant.lock().unwrap().mode, [4, 4, 0]);
+    source.abort();
+}
+
+#[tokio::test]
 async fn joint_motion_confirms_tracking_and_supports_settling_timeout() {
     use hex_arm::hardware::GoalTolerance;
     let bus = Bus::new();

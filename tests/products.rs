@@ -99,7 +99,7 @@ fn y6_gp80_matches_orocos_kdl_across_tool_changes() {
 }
 
 #[test]
-#[ignore = "requires HEX_ARM_PRODUCTS with Firefly Y6 and GP80 product descriptions"]
+#[ignore = "requires HEX_ARM_PRODUCTS with Firefly Y6, GP80 and GR80 product descriptions"]
 fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
     let dir = products();
     let mut arm =
@@ -111,12 +111,20 @@ fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
     }; 6];
     let start = JointState::at_rest(&Q);
     let options = LinearOptions::default();
-    for mounted in [false, true] {
-        if mounted {
-            arm.set_tool(Some(
-                ToolModel::gp80(dir.join("gp80"), Isometry3::identity(), 0.04).unwrap(),
-            ));
-        }
+    let mount = Isometry3::identity();
+    let gr80 = ToolModel::gr80(dir.join("gr80"), mount, 0.3).unwrap();
+    assert_eq!(gr80.joints()[0].name, "jaw_joint1");
+    assert_eq!(gr80.positions(), &[0.3]);
+    assert!(ToolModel::gr80(dir.join("gp80"), mount, 0.).is_err());
+    assert!(ToolModel::gp80(dir.join("gr80"), mount, 0.).is_err());
+    assert!(ToolModel::gr80(dir.join("gr80"), mount, 0.61).is_err());
+    for tool in [
+        None,
+        Some(ToolModel::gp80(dir.join("gp80"), mount, 0.04).unwrap()),
+        Some(gr80),
+    ] {
+        arm.set_tool(tool);
+        assert_eq!(arm.dof(), 6);
         let initial = arm.tcp_pose(&Q).unwrap();
         for (distance, angle) in [(0.025, 0.), (0., 0.12), (0.025, 0.06), (0., 0.)] {
             let mut target = initial;
@@ -190,13 +198,28 @@ fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
 #[test]
 #[ignore = "requires HEX_ARM_PRODUCTS and Python with PyKDL"]
 fn y6_fk_and_gravity_sweep_against_pykdl() {
+    compare_kdl_sweep("gp80");
+}
+
+#[test]
+#[ignore = "requires HEX_ARM_PRODUCTS with GR80 and Python with PyKDL"]
+fn y6_gr80_fk_and_gravity_sweep_against_pykdl() {
+    compare_kdl_sweep("gr80");
+}
+
+fn compare_kdl_sweep(product: &str) {
     use hex_arm::nalgebra::Quaternion;
     use std::process::Command;
 
     let dir = products();
     let python = std::env::var_os("HEX_ARM_KDL_PYTHON").unwrap_or_else(|| "python3".into());
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/common/kdl_reference.py");
-    let output = Command::new(python).arg(script).arg(&dir).output().unwrap();
+    let output = Command::new(python)
+        .arg(script)
+        .arg(&dir)
+        .arg(product)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -205,26 +228,35 @@ fn y6_fk_and_gravity_sweep_against_pykdl() {
     let rows = String::from_utf8(output.stdout).unwrap();
     let mut arm =
         ArmModel::new(Description::from_product_dir(dir.join("firefly_y6")).unwrap()).unwrap();
-    let mut previous_width = None;
+    let mut previous_opening = None;
     let mut maxima = [0.0_f64; 3];
     for row in rows.lines() {
         let v: Vec<f64> = row.split_whitespace().map(|v| v.parse().unwrap()).collect();
         assert_eq!(v.len(), 24);
-        let width = v[0];
-        if previous_width != Some(width) {
-            if width < 0.0 {
+        let opening = v[0];
+        if previous_opening != Some(opening) {
+            if opening < 0.0 {
                 arm.set_tool(None);
             } else if let Some(tool) = arm.tool_mut() {
-                tool.set_positions(&[width / 2.0]).unwrap();
+                let position = if product == "gp80" {
+                    opening / 2.0
+                } else {
+                    opening
+                };
+                tool.set_positions(&[position]).unwrap();
             } else {
-                arm.set_tool(Some(
-                    ToolModel::gp80(dir.join("gp80"), Isometry3::identity(), width).unwrap(),
-                ));
+                let mount = Isometry3::identity();
+                let tool = match product {
+                    "gp80" => ToolModel::gp80(dir.join(product), mount, opening),
+                    "gr80" => ToolModel::gr80(dir.join(product), mount, opening),
+                    _ => unreachable!(),
+                };
+                arm.set_tool(Some(tool.unwrap()));
             }
             arm.set_gravity(Vector3::from_row_slice(&v[1..4])).unwrap();
             arm.set_payload(v[4] * 0.25, Point3::new(0.02, -0.01, 0.03))
                 .unwrap();
-            previous_width = Some(width);
+            previous_opening = Some(opening);
         }
         let q = &v[5..11];
         let tcp = arm.tcp_pose(q).unwrap();
@@ -238,7 +270,7 @@ fn y6_fk_and_gravity_sweep_against_pykdl() {
     }
     assert_eq!(rows.lines().count(), 320);
     eprintln!(
-        "320 configurations, maximum position (m), angle (rad), gravity (Nm) errors: {maxima:?}"
+        "{product}, 320 configurations, maximum position (m), angle (rad), gravity (Nm) errors: {maxima:?}"
     );
     assert!(
         maxima[0] < 1e-6 && maxima[1] < 1e-6 && maxima[2] < 1e-5,

@@ -2,9 +2,17 @@ use crate::description::{Tree, valid_pose};
 use crate::serial::SerialDynamics;
 use crate::{Description, JointSpec, Result, invalid};
 use nalgebra::{DMatrix, Isometry3, Point3, Vector3};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GripperKind {
+    Gp80,
+    Gr80,
+}
 
 /// A separate URDF tree mounted to the arm flange. Its independent joints are
-/// configured in URDF units (meters for a prismatic finger). Mimics are derived.
+/// configured in URDF units (metres for a prismatic finger, radians for a rotary jaw).
+/// Mimics are derived.
 #[derive(Debug, Clone)]
 pub struct ToolModel {
     tree: Tree,
@@ -41,40 +49,89 @@ impl ToolModel {
     /// Mount a GP80 product description at the calibrated flange transform.
     /// The API takes the full distance between the two fingers in metres.
     pub fn gp80(
-        directory: impl AsRef<std::path::Path>,
+        directory: impl AsRef<Path>,
         flange_to_root: Isometry3<f64>,
         width_m: f64,
+    ) -> Result<Self> {
+        Self::from_gripper_product(
+            directory,
+            flange_to_root,
+            width_m / 2.0,
+            Some(GripperKind::Gp80),
+        )
+    }
+
+    /// Mount a GR80 with its single jaw angle in radians (zero is closed).
+    pub fn gr80(
+        directory: impl AsRef<Path>,
+        flange_to_root: Isometry3<f64>,
+        angle_rad: f64,
+    ) -> Result<Self> {
+        Self::from_gripper_product(
+            directory,
+            flange_to_root,
+            angle_rad,
+            Some(GripperKind::Gr80),
+        )
+    }
+
+    /// Load a closed GP80 or GR80, identifying the product from its URDF.
+    pub fn closed_gripper(
+        directory: impl AsRef<Path>,
+        flange_to_root: Isometry3<f64>,
+    ) -> Result<Self> {
+        Self::from_gripper_product(directory, flange_to_root, 0.0, None)
+    }
+
+    fn from_gripper_product(
+        directory: impl AsRef<Path>,
+        flange_to_root: Isometry3<f64>,
+        position: f64,
+        expected: Option<GripperKind>,
     ) -> Result<Self> {
         let tool = Self::new(
             Description::from_product_dir(directory)?,
             flange_to_root,
-            &[width_m / 2.0],
+            &[position],
         )?;
-        tool.gp80_joint()?;
+        let kind = expected
+            .or_else(|| tool.gripper_kind())
+            .ok_or_else(|| invalid("expected a GP80 or GR80 product description"))?;
+        tool.gripper_joint(kind)?;
         Ok(tool)
     }
 
-    pub(crate) fn is_gp80(&self) -> bool {
-        self.tree.name == "gp80"
+    pub(crate) fn gripper_kind(&self) -> Option<GripperKind> {
+        match self.tree.name.as_str() {
+            "gp80" => Some(GripperKind::Gp80),
+            "gr80" => Some(GripperKind::Gr80),
+            _ => None,
+        }
     }
 
-    pub(crate) fn gp80_joint(&self) -> Result<&JointSpec> {
-        let joints = self.joints();
-        if !self.is_gp80()
-            || joints.len() != 1
-            || joints[0].name != "finger_joint1"
-            || !self
+    pub(crate) fn gripper_joint(&self, kind: GripperKind) -> Result<&JointSpec> {
+        let (name, linear) = match kind {
+            GripperKind::Gp80 => ("finger_joint1", true),
+            GripperKind::Gr80 => ("jaw_joint1", false),
+        };
+        if self.gripper_kind() == Some(kind)
+            && let [joint] = self.joints()
+            && joint.name == name
+            && joint.lower.is_finite()
+            && joint.upper.is_finite()
+            && self
                 .tree
                 .links
                 .iter()
                 .filter_map(|l| l.edge.as_ref())
-                .any(|e| !e.mimic && e.linear && e.drive.index == 0)
+                .any(|e| !e.mimic && e.linear == linear && e.drive.index == 0)
         {
-            return Err(invalid(
-                "expected a GP80 with one independent prismatic finger_joint1",
-            ));
+            return Ok(joint);
         }
-        Ok(&joints[0])
+        let joint_type = if linear { "prismatic" } else { "revolute" };
+        Err(invalid(format!(
+            "expected {kind:?} with one independent bounded {joint_type} {name}"
+        )))
     }
 
     pub fn joints(&self) -> &[JointSpec] {
