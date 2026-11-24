@@ -26,6 +26,13 @@ struct Plant {
     track_gripper: bool,
     track_arm: bool,
 }
+impl Plant {
+    fn assert_only_heartbeats_since(&self, start: usize) {
+        for frame in &self.tx[start..] {
+            assert_eq!(frame.id().raw(), 0x70a);
+        }
+    }
+}
 struct Bus {
     nodes: &'static [u8],
     rx: broadcast::Sender<CanFrame>,
@@ -152,8 +159,9 @@ impl CanBus for Bus {
                 };
                 self.inject(0x700 + b[1] as u16, &[p.nmt[i]], false);
             }
-            0x290 => p.mode[..b.len()].copy_from_slice(b),
-            0x190 => {
+            0x70a => assert_eq!(b, &[5]),
+            0x28a => p.mode[..b.len()].copy_from_slice(b),
+            0x18a => {
                 assert_eq!(
                     b.len(),
                     8 * self.nodes.iter().filter(|&&id| id != 15).count()
@@ -219,7 +227,7 @@ fn config() -> BusConfig {
 #[tokio::test]
 async fn bare_arm_retries_only_the_failed_node_and_leaves_attached_auxiliary_alone() {
     let bus = Bus::new();
-    bus.plant.lock().unwrap().abort_write_once = Some((2, 0x4103, 4));
+    bus.plant.lock().unwrap().abort_write_once = Some((2, 0x1016, 1));
     let source = tokio::spawn(bus.clone().feedback());
     let mut cfg = config();
     cfg.tool = None;
@@ -238,6 +246,10 @@ async fn bare_arm_retries_only_the_failed_node_and_leaves_attached_auxiliary_alo
         .map(|f| f.data()[1])
         .collect();
     assert_eq!(nmt_targets, [2, 2]);
+    assert!(p.tx.iter().any(|f| f.id().raw() == 0x70a));
+    for id in [1, 2] {
+        assert_eq!(p.od[&(id, 0x1016, 1)], [250, 0, 10, 0]);
+    }
     assert!(
         p.tx.iter()
             .all(|f| f.id().raw() != 0x60f && !(f.id().raw() == 0 && f.data()[1] == 15))
@@ -245,6 +257,23 @@ async fn bare_arm_retries_only_the_failed_node_and_leaves_attached_auxiliary_alo
     assert_eq!(p.mode, [0; 3]);
     source.abort();
 }
+
+#[tokio::test]
+async fn external_heartbeat_management_skips_broadcast_and_consumer_writes() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = config();
+    cfg.manage_heartbeat = false;
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let p = bus.plant.lock().unwrap();
+    assert!(p.tx.iter().all(|f| f.id().raw() != 0x70a));
+    for id in NODES {
+        assert!(!p.od.contains_key(&(id, 0x1016, 1)));
+    }
+    source.abort();
+}
+
 fn axes() -> Vec<AxisControl> {
     ["shoulder", "elbow"]
         .into_iter()
@@ -276,13 +305,14 @@ async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
     {
         let p = bus.plant.lock().unwrap();
         assert_eq!(p.mode, [0; 3]);
+        assert_eq!(p.od[&(15, 0x1016, 1)], [250, 0, 10, 0]);
         assert!(
             p.tx.iter()
-                .all(|f| !matches!(f.id().raw(), 0x190 | 0x290 | 0x191 | 0x291))
+                .all(|f| !matches!(f.id().raw(), 0x18a | 0x28a | 0x191 | 0x291))
         );
         assert!(
             p.tx.iter()
-                .filter(|f| f.id().raw() >= 0x600
+                .filter(|f| (0x601..=0x67f).contains(&f.id().raw())
                     && f.data()[1..4] == [1, 0x44, 0]
                     && f.data()[0] != 0x40)
                 .all(|f| f.data()[4] == 0)
@@ -310,10 +340,10 @@ async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
         let p = bus.plant.lock().unwrap();
         let pdos: Vec<_> =
             p.tx.iter()
-                .filter(|f| matches!(f.id().raw(), 0x190 | 0x290))
+                .filter(|f| matches!(f.id().raw(), 0x18a | 0x28a))
                 .collect();
-        assert_eq!(pdos[0].id().raw(), 0x190);
-        assert_eq!(pdos[1].id().raw(), 0x290);
+        assert_eq!(pdos[0].id().raw(), 0x18a);
+        assert_eq!(pdos[1].id().raw(), 0x28a);
         assert_eq!(pdos[1].data(), &[4, 4]);
         assert_eq!(pdos.last().unwrap().data()[..8], expected);
         assert_eq!(p.mode, [4, 4, 0]);
@@ -369,7 +399,7 @@ async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
     assert!(servo.tick().await.is_err());
     drop(servo);
     let p = bus.plant.lock().unwrap();
-    assert_eq!(p.tx.len(), tx);
+    p.assert_only_heartbeats_since(tx);
     assert_eq!(p.mode, [4, 4, 0]);
 }
 
@@ -456,7 +486,7 @@ async fn bare_firefly_deployment_parameters_reach_the_preload_and_hold_frames() 
             let p = bus.plant.lock().unwrap();
             let mut frames =
                 p.tx.iter()
-                    .filter(|f| matches!(f.id().raw(), 0x190 | 0x290));
+                    .filter(|f| matches!(f.id().raw(), 0x18a | 0x28a));
             assert_eq!(frames.next().unwrap().data(), expected.as_slice());
             assert_eq!(frames.next().unwrap().data(), &[4; 6]);
             assert_eq!(frames.next().unwrap().data(), expected.as_slice());
@@ -521,6 +551,7 @@ async fn commissioning_an_enabled_node_is_read_only_for_the_whole_batch() {
     assert_eq!(p.mode, [0, 4, 0]);
     assert!(
         p.tx.iter()
+            .filter(|f| f.id().raw() != 0x70a)
             .all(|f| (0x601..=0x67f).contains(&f.id().raw()) && f.data()[0] == 0x40)
     );
     source.abort();
@@ -571,7 +602,10 @@ async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
             .await
             .is_err()
     );
-    assert_eq!(before, bus.plant.lock().unwrap().tx.len());
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
     bus.plant.lock().unwrap().abort_write_once = Some((15, 0x4581, 0));
     assert!(
         servo
@@ -600,7 +634,7 @@ async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
             raw,
             ((0.03825_f64 - 0.01) / -0.05 * 16777216.).round() as i32
         );
-        assert!(p.tx[before..].iter().any(|f| f.id().raw() == 0x190));
+        assert!(p.tx[before..].iter().any(|f| f.id().raw() == 0x18a));
     }
     // The drive accepted its command, but the stationary jaws have not arrived.
     assert!(matches!(
@@ -706,7 +740,10 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
                 .is_err()
         );
     }
-    assert_eq!(bus.plant.lock().unwrap().tx.len(), before);
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
     let open = servo
         .command_gr80(Gr80Target::Open, limits, period)
         .await

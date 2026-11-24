@@ -1,5 +1,5 @@
-//! Meow Motor transport. Commissioning only prepares PDOs. Motor mode changes
-//! are requested explicitly through the arm and gripper control interfaces.
+//! Meow Motor transport. Commissioning configures PDOs and heartbeat monitoring.
+//! Motor mode changes are requested explicitly through the arm and gripper control interfaces.
 pub mod firefly_y6_bare;
 mod gripper;
 pub use gripper::{Gr80Limits, Gr80State, Gr80Target, GripperLimits, GripperState, GripperTarget};
@@ -18,7 +18,7 @@ use hex_motor::{
     },
 };
 pub use servo::{AxisControl, CycleReport, Direction, GoalTolerance, Servo};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 /// A separate pair of COB-IDs lets an auxiliary drive keep its own command channels.
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +47,7 @@ pub struct BusConfig {
     pub profile: PdoProfile,
     pub mapping: CompressedMitMapping,
     pub brs: bool,
-    /// Produce a heartbeat and configure the firmware's 0x1016 consumer.
+    /// Broadcast the host heartbeat and set each motor's `0x1016:01` timeout to 250 ms.
     /// False preserves existing consumer settings during commissioning.
     pub manage_heartbeat: bool,
 }
@@ -56,7 +56,7 @@ impl BusConfig {
     pub fn firefly_y6(tool_node: Option<u8>) -> Self {
         Self {
             arm_nodes: vec![1, 2, 3, 4, 5, 6],
-            host_id: 0x10,
+            host_id: 10,
             tool: tool_node.map(|node_id| ToolNode {
                 node_id,
                 pdo_host_id: 0x11,
@@ -71,7 +71,7 @@ impl BusConfig {
                 ..Default::default()
             },
             brs: true,
-            manage_heartbeat: false,
+            manage_heartbeat: true,
         }
     }
 
@@ -124,6 +124,7 @@ impl ArmBus {
         }
         let options = MeowMotorManagerOptions {
             heartbeat_node_id: config.host_id,
+            consumer_heartbeat_timeout: Duration::from_millis(250),
             broadcast_heartbeat: config.manage_heartbeat,
             auto_identify: false,
             ..Default::default()
