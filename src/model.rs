@@ -1,0 +1,319 @@
+use crate::description::{Tree, valid_pose};
+use crate::serial::SerialDynamics;
+use crate::{Description, JointSpec, Result, invalid};
+use nalgebra::{DMatrix, Isometry3, Point3, Vector3};
+
+/// A separate URDF tree mounted to the arm flange. Its independent joints are
+/// configured in URDF units (meters for a prismatic finger). Mimics are derived.
+#[derive(Debug, Clone)]
+pub struct ToolModel {
+    tree: Tree,
+    mount: Isometry3<f64>,
+    tcp_offset: Isometry3<f64>,
+    positions: Vec<f64>,
+    flange_to_tip: Isometry3<f64>,
+    mass: f64,
+    first_moment: Vector3<f64>,
+}
+
+impl ToolModel {
+    pub fn new(
+        description: Description,
+        flange_to_root: Isometry3<f64>,
+        positions: &[f64],
+    ) -> Result<Self> {
+        if !valid_pose(&flange_to_root) {
+            return Err(invalid("invalid tool mount"));
+        }
+        let mut tool = Self {
+            tree: Tree::build(description)?,
+            mount: flange_to_root,
+            tcp_offset: Isometry3::identity(),
+            positions: Vec::new(),
+            flange_to_tip: Isometry3::identity(),
+            mass: 0.0,
+            first_moment: Vector3::zeros(),
+        };
+        tool.set_positions(positions)?;
+        Ok(tool)
+    }
+
+    /// Mount a GP80 product description at the calibrated flange transform.
+    /// The API takes the full distance between the two fingers in metres.
+    pub fn gp80(
+        directory: impl AsRef<std::path::Path>,
+        flange_to_root: Isometry3<f64>,
+        width_m: f64,
+    ) -> Result<Self> {
+        let tool = Self::new(
+            Description::from_product_dir(directory)?,
+            flange_to_root,
+            &[width_m / 2.0],
+        )?;
+        tool.gp80_joint()?;
+        Ok(tool)
+    }
+
+    pub(crate) fn is_gp80(&self) -> bool {
+        self.tree.name == "gp80"
+    }
+
+    pub(crate) fn gp80_joint(&self) -> Result<&JointSpec> {
+        let joints = self.joints();
+        if !self.is_gp80()
+            || joints.len() != 1
+            || joints[0].name != "finger_joint1"
+            || !self
+                .tree
+                .links
+                .iter()
+                .filter_map(|l| l.edge.as_ref())
+                .any(|e| !e.mimic && e.linear && e.drive.index == 0)
+        {
+            return Err(invalid(
+                "expected a GP80 with one independent prismatic finger_joint1",
+            ));
+        }
+        Ok(&joints[0])
+    }
+
+    pub fn joints(&self) -> &[JointSpec] {
+        &self.tree.drivers
+    }
+    pub fn positions(&self) -> &[f64] {
+        &self.positions
+    }
+    pub fn mass_kg(&self) -> f64 {
+        self.mass
+    }
+
+    pub fn set_positions(&mut self, positions: &[f64]) -> Result<()> {
+        let frames = self.tree.frames(positions, true)?;
+        let mut mass = 0.0;
+        let mut first_moment = Vector3::zeros();
+        for (l, frame) in self.tree.links.iter().zip(&frames) {
+            mass += l.mass;
+            first_moment += l.mass * (self.mount * frame * l.com).coords;
+        }
+        self.flange_to_tip = self.mount * frames[self.tree.tip];
+        self.mass = mass;
+        self.first_moment = first_moment;
+        self.positions = positions.to_vec();
+        Ok(())
+    }
+
+    /// Apply a calibrated transform from the URDF tip to the physical TCP.
+    pub fn set_tcp_offset(&mut self, tip_to_tcp: Isometry3<f64>) -> Result<()> {
+        if !valid_pose(&tip_to_tcp) {
+            return Err(invalid("invalid tool-center offset"));
+        }
+        self.tcp_offset = tip_to_tcp;
+        Ok(())
+    }
+
+    pub fn flange_to_tcp(&self) -> Isometry3<f64> {
+        self.flange_to_tip * self.tcp_offset
+    }
+}
+
+/// Fixed-base serial arm. Fixed side links contribute mass at their actual
+/// attachment points. Tool degrees of freedom are independent of the arm IK.
+#[derive(Debug, Clone)]
+pub struct ArmModel {
+    pub(crate) tree: Tree,
+    serial: Option<SerialDynamics>,
+    tool: Option<ToolModel>,
+    gravity: Vector3<f64>,
+    payload_mass: f64,
+    payload_com: Point3<f64>,
+}
+
+impl ArmModel {
+    pub fn new(description: Description) -> Result<Self> {
+        let tree = Tree::build(description)?;
+        let mut on_path = vec![false; tree.links.len()];
+        let mut i = tree.tip;
+        while i != 0 {
+            on_path[i] = true;
+            i = tree.links[i].parent;
+        }
+        for (i, link) in tree.links.iter().enumerate() {
+            if let Some(e) = &link.edge
+                && (!on_path[i] || e.mimic)
+            {
+                return Err(invalid(
+                    "arm coordinates must be independent joints on the base-to-flange path",
+                ));
+            }
+        }
+        if tree.drivers.is_empty() {
+            return Err(invalid("arm has no movable joints"));
+        }
+        Ok(Self {
+            serial: SerialDynamics::from_tree(&tree),
+            tree,
+            tool: None,
+            gravity: Vector3::new(0., 0., -9.80665),
+            payload_mass: 0.,
+            payload_com: Point3::origin(),
+        })
+    }
+
+    pub fn joints(&self) -> &[JointSpec] {
+        &self.tree.drivers
+    }
+    pub fn dof(&self) -> usize {
+        self.tree.drivers.len()
+    }
+    pub fn tool(&self) -> Option<&ToolModel> {
+        self.tool.as_ref()
+    }
+    pub fn tool_mut(&mut self) -> Option<&mut ToolModel> {
+        self.clear_load_cache();
+        self.tool.as_mut()
+    }
+
+    /// Replace the tool and clear the previous grasped payload.
+    pub fn set_tool(&mut self, tool: Option<ToolModel>) {
+        self.clear_load_cache();
+        self.tool = tool;
+        self.payload_mass = 0.0;
+        self.payload_com = Point3::origin();
+    }
+
+    /// Additional grasped mass and center of mass expressed in the active TCP.
+    pub fn set_payload(&mut self, mass_kg: f64, com_tcp: Point3<f64>) -> Result<()> {
+        if !mass_kg.is_finite() || mass_kg < 0. || !com_tcp.coords.iter().all(|x| x.is_finite()) {
+            return Err(invalid("invalid TCP payload"));
+        }
+        self.clear_load_cache();
+        self.payload_mass = mass_kg;
+        self.payload_com = com_tcp;
+        Ok(())
+    }
+
+    fn clear_load_cache(&mut self) {
+        if let Some(serial) = &mut self.serial {
+            serial.clear_load();
+        }
+    }
+
+    /// Total tool and grasped mass, and its first moment in the flange frame.
+    fn flange_load(&self) -> (f64, Vector3<f64>) {
+        let mut mass = self.payload_mass;
+        let mut moment = self.payload_mass * (self.flange_to_tcp() * self.payload_com).coords;
+        if let Some(tool) = &self.tool {
+            mass += tool.mass;
+            moment += tool.first_moment;
+        }
+        (mass, moment)
+    }
+
+    /// Gravitational acceleration in the base frame (m/s²), including a tilted base.
+    pub fn set_gravity(&mut self, gravity: Vector3<f64>) -> Result<()> {
+        if !gravity.iter().all(|x| x.is_finite()) {
+            return Err(invalid("non-finite gravity vector"));
+        }
+        self.gravity = gravity;
+        Ok(())
+    }
+
+    pub fn flange_name(&self) -> &str {
+        &self.tree.tip_name
+    }
+    pub fn tcp_name(&self) -> &str {
+        self.tool
+            .as_ref()
+            .map_or(self.flange_name(), |t| t.tree.tip_name.as_str())
+    }
+    pub(crate) fn flange_to_tcp(&self) -> Isometry3<f64> {
+        self.tool
+            .as_ref()
+            .map_or_else(Isometry3::identity, ToolModel::flange_to_tcp)
+    }
+
+    pub fn flange_pose(&self, q: &[f64]) -> Result<Isometry3<f64>> {
+        match &self.serial {
+            Some(serial) => serial.flange_pose(q),
+            None => Ok(self.tree.frames(q, false)?[self.tree.tip]),
+        }
+    }
+
+    pub fn tcp_pose(&self, q: &[f64]) -> Result<Isometry3<f64>> {
+        Ok(self.flange_pose(q)? * self.flange_to_tcp())
+    }
+
+    /// Geometric TCP Jacobian in the base frame, [linear velocity; angular velocity].
+    pub fn jacobian(&self, q: &[f64]) -> Result<DMatrix<f64>> {
+        let frames = self.tree.frames(q, false)?;
+        let tcp = frames[self.tree.tip] * self.flange_to_tcp();
+        Ok(self.jacobian_at(&frames, tcp.translation.vector))
+    }
+
+    pub(crate) fn jacobian_at(&self, frames: &[Isometry3<f64>], tcp: Vector3<f64>) -> DMatrix<f64> {
+        let mut jac = DMatrix::zeros(6, self.dof());
+        for (link, frame) in self.tree.links.iter().zip(frames) {
+            if let Some(e) = &link.edge {
+                let axis = frame.rotation * e.axis.as_ref();
+                let linear = if e.linear {
+                    axis
+                } else {
+                    axis.cross(&(tcp - frame.translation.vector))
+                };
+                jac.fixed_view_mut::<3, 1>(0, e.drive.index)
+                    .copy_from(&linear);
+                if !e.linear {
+                    jac.fixed_view_mut::<3, 1>(3, e.drive.index)
+                        .copy_from(&axis);
+                }
+            }
+        }
+        jac
+    }
+
+    /// Static inverse dynamics at measured coordinates. Returns the effort the
+    /// actuator must apply to balance gravity (N·m for revolute joints, N for linear).
+    pub fn gravity_effort(&self, measured_q: &[f64]) -> Result<Vec<f64>> {
+        let (load_mass, load_moment) = self.flange_load();
+        if let Some(serial) = &self.serial {
+            return serial.gravity_effort(measured_q, self.gravity, load_mass, load_moment);
+        }
+        let frames = self.tree.frames(measured_q, false)?;
+        let mut loads: Vec<_> = self
+            .tree
+            .links
+            .iter()
+            .zip(&frames)
+            .map(|(l, f)| (l.mass, l.mass * (f * l.com).coords))
+            .collect();
+        let flange = frames[self.tree.tip];
+        let (mass, moment) = &mut loads[self.tree.tip];
+        *mass += load_mass;
+        *moment += flange.rotation * load_moment + load_mass * flange.translation.vector;
+        let mut effort = vec![0.0; self.dof()];
+        for i in (1..frames.len()).rev() {
+            let link = &self.tree.links[i];
+            let frame = &frames[i];
+            let (mass, moment) = loads[i];
+            if let Some(e) = &link.edge {
+                let axis = frame.rotation * e.axis.as_ref();
+                let wrench = if e.linear {
+                    -self.gravity * mass
+                } else {
+                    (moment - mass * frame.translation.vector).cross(&-self.gravity)
+                };
+                effort[e.drive.index] = axis.dot(&wrench);
+            }
+            loads[link.parent].0 += mass;
+            loads[link.parent].1 += moment;
+        }
+        Ok(effort)
+    }
+
+    pub(crate) fn rotary(&self) -> bool {
+        self.tree
+            .links
+            .iter()
+            .all(|l| l.edge.as_ref().is_none_or(|edge| !edge.linear))
+    }
+}

@@ -1,0 +1,786 @@
+//! In-memory bus exercising the public hardware entry points without a CAN device.
+mod common;
+use async_trait::async_trait;
+use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
+use hex_arm::{
+    AxisLimits, CartesianTarget, IkOptions, Point3,
+    hardware::{ArmBus, AxisControl, BusConfig, Direction},
+};
+use hex_motor::meow_motor::{CompressedMitTarget, PRODUCT_CODE_4342, VENDOR_ID};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+
+const NODES: [u8; 3] = [1, 2, 15];
+struct Plant {
+    nmt: Vec<u8>,
+    mode: Vec<u8>,
+    rev: Vec<f64>,
+    velocity: Vec<f64>,
+    abort_write_once: Option<(u8, u16, u8)>,
+    od: HashMap<(u8, u16, u8), Vec<u8>>,
+    tx: Vec<CanFrame>,
+    track_gripper: bool,
+    track_arm: bool,
+}
+struct Bus {
+    nodes: &'static [u8],
+    rx: broadcast::Sender<CanFrame>,
+    plant: Mutex<Plant>,
+}
+
+impl Bus {
+    fn new() -> Arc<Self> {
+        Self::with_nodes(&NODES)
+    }
+
+    fn with_nodes(nodes: &'static [u8]) -> Arc<Self> {
+        let (rx, _) = broadcast::channel(2048);
+        Arc::new(Self {
+            nodes,
+            rx,
+            plant: Mutex::new(Plant {
+                nmt: vec![127; nodes.len()],
+                mode: vec![0; nodes.len()],
+                rev: vec![0.; nodes.len()],
+                velocity: vec![0.; nodes.len()],
+                abort_write_once: None,
+                od: HashMap::new(),
+                tx: Vec::new(),
+                track_gripper: false,
+                track_arm: false,
+            }),
+        })
+    }
+    fn inject(&self, id: u16, b: &[u8], fd: bool) {
+        let f = if fd {
+            CanFrame::new_fd(id, b, true)
+        } else {
+            CanFrame::new_data(id, b)
+        }
+        .unwrap();
+        let _ = self.rx.send(f);
+    }
+    async fn feedback(self: Arc<Self>) {
+        let mut t = 0u16;
+        loop {
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            t = t.wrapping_add(4000);
+            let mut plant = self.plant.lock().unwrap();
+            for (slot, &id) in self.nodes.iter().enumerate() {
+                plant.rev[slot] += plant.velocity[slot] * 0.004;
+                if id == 15
+                    && plant.mode[slot] == 1
+                    && plant.track_gripper
+                    && let Some(bytes) = plant.od.get(&(id, 0x457a, 0))
+                {
+                    let target =
+                        i32::from_le_bytes(bytes[..].try_into().unwrap()) as f64 / 16777216.;
+                    let step = (target - plant.rev[slot]).clamp(-0.02, 0.02);
+                    plant.rev[slot] += step;
+                }
+                self.inject(0x700 + id as u16, &[plant.nmt[slot]], false);
+                if plant.nmt[slot] == 5 {
+                    let mut p = [0u8; 8];
+                    p[..4].copy_from_slice(
+                        &((plant.rev[slot] * 16777216.).round() as i32).to_le_bytes(),
+                    );
+                    p[4..6].copy_from_slice(&t.to_le_bytes());
+                    self.inject(0x180 + id as u16, &p, true);
+                    self.inject(
+                        0x280 + id as u16,
+                        &[plant.mode[slot], 0, 0, 30, 0, 30, 0],
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
+struct Receiver {
+    filter: CanFilter,
+    rx: broadcast::Receiver<CanFrame>,
+}
+#[async_trait]
+impl CanRx for Receiver {
+    async fn recv(&mut self) -> Result<CanFrame, CanIoError> {
+        loop {
+            let f = self.rx.recv().await.map_err(|_| CanIoError::Disconnected)?;
+            if self.filter.matches(&f) {
+                return Ok(f);
+            }
+        }
+    }
+    fn try_recv(&mut self) -> Result<Option<CanFrame>, CanIoError> {
+        while let Ok(f) = self.rx.try_recv() {
+            if self.filter.matches(&f) {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    }
+}
+#[async_trait]
+impl CanBus for Bus {
+    async fn subscribe(&self, filter: CanFilter) -> Result<Box<dyn CanRx>, CanIoError> {
+        Ok(Box::new(Receiver {
+            filter,
+            rx: self.rx.subscribe(),
+        }))
+    }
+    fn capabilities(&self) -> CanCapabilities {
+        CanCapabilities {
+            fd: true,
+            max_dlen: 64,
+        }
+    }
+    async fn send(&self, frame: CanFrame) -> Result<(), CanIoError> {
+        let cid = frame.id().raw() as u16;
+        let b = frame.data();
+        let mut p = self.plant.lock().unwrap();
+        p.tx.push(frame);
+        match cid {
+            0 => {
+                let i = self.nodes.iter().position(|&id| id == b[1]).unwrap();
+                p.nmt[i] = match b[0] {
+                    0x80 => 127,
+                    1 => 5,
+                    _ => panic!("unexpected NMT"),
+                };
+                self.inject(0x700 + b[1] as u16, &[p.nmt[i]], false);
+            }
+            0x290 => p.mode[..b.len()].copy_from_slice(b),
+            0x190 => {
+                assert_eq!(
+                    b.len(),
+                    8 * self.nodes.iter().filter(|&&id| id != 15).count()
+                );
+                if p.track_arm {
+                    let map = config().mapping;
+                    for (i, lane) in b.chunks_exact(8).enumerate() {
+                        let pos = f64::from(u16::from_le_bytes([lane[6], lane[7]]));
+                        p.rev[i] = f64::from(map.position_min)
+                            + pos * f64::from(map.position_max - map.position_min) / 65535.;
+                    }
+                }
+            }
+            0x601..=0x67f => {
+                let id = (cid - 0x600) as u8;
+                let slot = self.nodes.iter().position(|&n| n == id).unwrap();
+                let idx = u16::from_le_bytes([b[1], b[2]]);
+                let sub = b[3];
+                let mut reply = [0u8; 8];
+                reply[1..4].copy_from_slice(&b[1..4]);
+                if b[0] == 0x40 {
+                    let data = match (idx, sub) {
+                        (0x1018, 1) => VENDOR_ID.to_le_bytes().to_vec(),
+                        (0x1018, 2) => PRODUCT_CODE_4342.to_le_bytes().to_vec(),
+                        (0x1018, 3 | 4) => (id as u32).to_le_bytes().to_vec(),
+                        (0x1008, 0) => b"test".to_vec(),
+                        (0x2001, 0) => vec![4],
+                        (0x2001, 1) => vec![id],
+                        (0x2001, 4) => vec![1],
+                        (0x2001, 2) => 1_000_000u32.to_le_bytes().to_vec(),
+                        (0x2001, 3) => 5_000_000u32.to_le_bytes().to_vec(),
+                        (0x4402, 0) => vec![p.mode[slot]],
+                        (0x453f, 0) => vec![0; 2],
+                        _ => p.od.get(&(id, idx, sub)).cloned().unwrap_or(vec![0; 4]),
+                    };
+                    reply[0] = 0x43 | ((4 - data.len()) as u8) << 2;
+                    reply[4..4 + data.len()].copy_from_slice(&data);
+                } else if p.abort_write_once == Some((id, idx, sub)) {
+                    p.abort_write_once = None;
+                    reply[0] = 0x80;
+                    reply[4..8].copy_from_slice(&0x0800_0020u32.to_le_bytes());
+                } else {
+                    let n = 4 - ((b[0] >> 2) & 3) as usize;
+                    p.od.insert((id, idx, sub), b[4..4 + n].to_vec());
+                    if idx == 0x4401 {
+                        p.mode[slot] = b[4];
+                    }
+                    reply[0] = 0x60;
+                }
+                self.inject(0x580 + id as u16, &reply, false);
+            }
+            other => panic!("unexpected frame {other:#x}"),
+        }
+        Ok(())
+    }
+}
+fn config() -> BusConfig {
+    let mut c = BusConfig::firefly_y6(Some(15));
+    c.arm_nodes = vec![1, 2];
+    c
+}
+
+#[tokio::test]
+async fn bare_arm_retries_only_the_failed_node_and_leaves_attached_auxiliary_alone() {
+    let bus = Bus::new();
+    bus.plant.lock().unwrap().abort_write_once = Some((2, 0x4103, 4));
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = config();
+    cfg.tool = None;
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    let Err(hex_arm::Error::Batch(errors)) = hw.initialize().await else {
+        panic!("expected the injected configuration failure");
+    };
+    assert_eq!(errors.iter().map(|e| e.0).collect::<Vec<_>>(), [2]);
+    assert!(hw.node_status(1).unwrap().lifecycle.is_ready());
+    let before = bus.plant.lock().unwrap().tx.len();
+    hw.initialize().await.unwrap();
+    let p = bus.plant.lock().unwrap();
+    let nmt_targets: Vec<_> = p.tx[before..]
+        .iter()
+        .filter(|f| f.id().raw() == 0)
+        .map(|f| f.data()[1])
+        .collect();
+    assert_eq!(nmt_targets, [2, 2]);
+    assert!(
+        p.tx.iter()
+            .all(|f| f.id().raw() != 0x60f && !(f.id().raw() == 0 && f.data()[1] == 15))
+    );
+    assert_eq!(p.mode, [0; 3]);
+    source.abort();
+}
+fn axes() -> Vec<AxisControl> {
+    ["shoulder", "elbow"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| AxisControl {
+            joint: name.into(),
+            node_id: i as u8 + 1,
+            direction: if i == 0 {
+                Direction::Negative
+            } else {
+                Direction::Positive
+            },
+            zero_offset_rad: 0.,
+            raw_nm_per_nm: if i == 0 { 2. } else { 1. },
+            kp_nm_per_rad: 1.,
+            kd_nm_s_per_rad: 0.1,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let config = config();
+    let map = config.mapping;
+    let mut hw = ArmBus::new(bus.clone(), config).unwrap();
+    hw.initialize().await.unwrap();
+    {
+        let p = bus.plant.lock().unwrap();
+        assert_eq!(p.mode, [0; 3]);
+        assert!(
+            p.tx.iter()
+                .all(|f| !matches!(f.id().raw(), 0x190 | 0x290 | 0x191 | 0x291))
+        );
+        assert!(
+            p.tx.iter()
+                .filter(|f| f.id().raw() >= 0x600
+                    && f.data()[1..4] == [1, 0x44, 0]
+                    && f.data()[0] != 0x40)
+                .all(|f| f.data()[4] == 0)
+        );
+    }
+    // Retrying a completed batch rechecks the nodes and preserves their PDO maps.
+    hw.initialize().await.unwrap();
+    let mut model = common::arm();
+    model
+        .set_gravity(hex_arm::Vector3::new(0., 0., -10.))
+        .unwrap();
+    let mut servo = hw.enable_hold(model, axes()).await.unwrap();
+    let report = servo.tick().await.unwrap();
+    assert!((report.requested_gravity_nm[0] + 27.1).abs() < 1e-10);
+    assert_eq!(report.commanded_gravity_nm[0], -16.);
+    let expected = CompressedMitTarget {
+        position: 0.,
+        velocity: 0.,
+        torque: 32.,
+        kp: (2. * std::f64::consts::TAU) as f32,
+        kd: (0.2 * std::f64::consts::TAU) as f32,
+    }
+    .to_le_bytes(&map);
+    {
+        let p = bus.plant.lock().unwrap();
+        let pdos: Vec<_> =
+            p.tx.iter()
+                .filter(|f| matches!(f.id().raw(), 0x190 | 0x290))
+                .collect();
+        assert_eq!(pdos[0].id().raw(), 0x190);
+        assert_eq!(pdos[1].id().raw(), 0x290);
+        assert_eq!(pdos[1].data(), &[4, 4]);
+        assert_eq!(pdos.last().unwrap().data()[..8], expected);
+        assert_eq!(p.mode, [4, 4, 0]);
+    }
+    // Change the encoder, not the hold target: gravity must follow the measured pose.
+    bus.plant.lock().unwrap().rev[0] = -0.25;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = servo.tick().await.unwrap();
+    assert!(report.requested_gravity_nm.iter().all(|x| x.abs() < 1e-9));
+    let limits = [AxisLimits {
+        velocity: 0.5,
+        acceleration: 1.,
+        jerk: 4.,
+    }; 2];
+    assert!(
+        servo
+            .move_to(
+                CartesianTarget::Position(Point3::new(90., 1., 6.)),
+                &limits,
+                IkOptions::default()
+            )
+            .is_err()
+    );
+    assert!(servo.tick().await.unwrap().at_trajectory_end);
+    bus.plant.lock().unwrap().velocity[1] = 8.;
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    assert!(servo.tick().await.is_ok());
+    assert_eq!(bus.plant.lock().unwrap().mode, [4, 4, 0]);
+    {
+        let mut p = bus.plant.lock().unwrap();
+        p.velocity[1] = 0.;
+        p.rev[1] = 0.;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let goal = servo.model().tcp_pose(&[1.55, 0.02]).unwrap();
+    let duration = servo
+        .move_to(CartesianTarget::Pose(goal), &limits, IkOptions::default())
+        .unwrap();
+    assert!(duration > 0.);
+    assert!(!servo.tick().await.unwrap().at_trajectory_end);
+    assert!(
+        servo
+            .run_until(Duration::from_millis(4), |r| r.at_trajectory_end)
+            .await
+            .unwrap()
+            .at_trajectory_end
+    );
+    // Loss of telemetry only reports an error. Even dropping the servo sends no mode frame.
+    source.abort();
+    let _ = source.await;
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let tx = bus.plant.lock().unwrap().tx.len();
+    assert!(servo.tick().await.is_err());
+    drop(servo);
+    let p = bus.plant.lock().unwrap();
+    assert_eq!(p.tx.len(), tx);
+    assert_eq!(p.mode, [4, 4, 0]);
+}
+
+fn six_axis_description() -> hex_arm::Description {
+    let mut xml = String::from(r#"<robot name="firefly_y6"><link name="base_link"/>"#);
+    let mut parent = String::from("base_link");
+    for i in 1..=6 {
+        let velocity = if i == 1 { 0.5 } else { 6.0 };
+        xml.push_str(&format!(
+            r#"
+            <link name="link_{i}"><inertial><origin xyz="1 0 0"/><mass value="1"/>
+              <inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/></inertial></link>
+            <joint name="joint_{i}" type="revolute"><parent link="{parent}"/>
+              <child link="link_{i}"/><axis xyz="0 1 0"/>
+              <limit lower="-3" upper="3" velocity="{velocity}" effort="6"/></joint>"#
+        ));
+        parent = format!("link_{i}");
+    }
+    xml.push_str("</robot>");
+    hex_arm::Description::from_urdf(&xml, "base_link", "link_6").unwrap()
+}
+
+#[tokio::test]
+async fn bare_firefly_deployment_parameters_reach_the_preload_and_hold_frames() {
+    use hex_arm::hardware::firefly_y6_bare as bare;
+    use std::f64::consts::TAU;
+
+    let jerks = [2., 3., 4., 5., 6., 7.];
+    for (i, limit) in bare::planning_limits(jerks).iter().enumerate() {
+        assert_eq!(limit.velocity, 2.0106192982974673);
+        assert_eq!(limit.acceleration, 0.9375);
+        assert_eq!(limit.jerk, jerks[i]);
+    }
+    let factors = [1.5, 0.5, 1., 1., 1., 1.];
+    let calibration = std::array::from_fn(|i| bare::AxisCalibration {
+        direction: if i < 2 {
+            Direction::Negative
+        } else {
+            Direction::Positive
+        },
+        zero_offset_rad: if i == 0 { TAU / 16. } else { 0. },
+        raw_nm_per_nm: factors[i],
+    });
+    for (min, max) in [(-32., 32.), (-1.5, 2.)] {
+        let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6]);
+        bus.plant.lock().unwrap().rev[0] = 1. / 16.;
+        let source = tokio::spawn(bus.clone().feedback());
+        let mut config = BusConfig::firefly_y6(None);
+        config.mapping.torque_min = min;
+        config.mapping.torque_max = max;
+        let map = config.mapping;
+        let mut hw = ArmBus::new(bus.clone(), config).unwrap();
+        hw.initialize().await.unwrap();
+        let mut servo = bare::enable_hold(&mut hw, six_axis_description(), calibration)
+            .await
+            .unwrap();
+        let joints = servo.model().joints();
+        assert_eq!(joints[0].velocity, 0.5);
+        assert_eq!(joints[1].velocity, 2.2340214425527414);
+        assert_eq!(joints[1].acceleration, 1.2566370614359172);
+        let report = servo.tick().await.unwrap();
+        let kp = [100., 100., 150., 110., 80., 80.];
+        let raw_torques = [0.3_f64, 2.5, -5., -1., -0.2, -0.1];
+        let mut expected = Vec::new();
+        for i in 0..6 {
+            assert!(report.measured_q[i].abs() < 1e-12);
+            // hex-arm-dynamics accumulates the six masses in f32.
+            assert!((report.requested_gravity_nm[i] + (6 - i) as f64 * 9.81).abs() < 1e-5);
+            let raw = raw_torques[i].clamp(min.into(), max.into());
+            let sign = if i < 2 { -1. } else { 1. };
+            assert!((report.commanded_gravity_nm[i] - sign * raw / factors[i]).abs() < 1e-10);
+            expected.extend_from_slice(
+                &CompressedMitTarget {
+                    position: if i == 0 { 1. / 16. } else { 0. },
+                    velocity: 0.,
+                    kp: (kp[i] * factors[i] * TAU) as f32,
+                    kd: (15. * factors[i] * TAU) as f32,
+                    torque: raw as f32,
+                }
+                .to_le_bytes(&map),
+            );
+        }
+        {
+            let p = bus.plant.lock().unwrap();
+            let mut frames =
+                p.tx.iter()
+                    .filter(|f| matches!(f.id().raw(), 0x190 | 0x290));
+            assert_eq!(frames.next().unwrap().data(), expected.as_slice());
+            assert_eq!(frames.next().unwrap().data(), &[4; 6]);
+            assert_eq!(frames.next().unwrap().data(), expected.as_slice());
+            assert!(frames.next().is_none());
+        }
+        bus.plant.lock().unwrap().velocity[1] = 1.; // 2π rad/s, above the planning limit
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(servo.tick().await.is_ok());
+        assert_eq!(bus.plant.lock().unwrap().mode, [4; 6]);
+        source.abort();
+    }
+}
+
+#[tokio::test]
+async fn calibrated_tool_feedback_updates_tcp_and_gravity_without_enabling_the_tool() {
+    use hex_arm::{Description, Isometry3, ToolModel, hardware::ToolEncoder};
+    let xml = r#"<robot name="slide"><link name="root"/><link name="finger"><inertial><mass value="1"/>
+      <inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/></inertial></link>
+      <joint name="q" type="prismatic"><parent link="root"/><child link="finger"/><axis xyz="1 0 0"/>
+      <limit lower="0" upper="0.04" velocity="0.1" effort="20"/></joint></robot>"#;
+    let mut cfg = config();
+    cfg.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
+        joint_index: 0,
+        units_per_rev: 0.04,
+        offset: 0.,
+    });
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut arm = common::arm();
+    arm.set_tool(Some(
+        ToolModel::new(
+            Description::from_urdf(xml, "root", "finger").unwrap(),
+            Isometry3::identity(),
+            &[0.],
+        )
+        .unwrap(),
+    ));
+    let mut servo = hw.enable_hold(arm, axes()).await.unwrap();
+    let initial = servo.tick().await.unwrap();
+    bus.plant.lock().unwrap().rev[2] = 0.5;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let next = servo.tick().await.unwrap();
+    assert!((servo.model().tool().unwrap().positions()[0] - 0.02).abs() < 1e-10);
+    assert!(
+        (next.requested_gravity_nm[0] - initial.requested_gravity_nm[0] + 0.02 * 9.80665).abs()
+            < 1e-10
+    );
+    assert_eq!(bus.plant.lock().unwrap().mode[2], 0);
+    source.abort();
+}
+
+#[tokio::test]
+async fn commissioning_an_enabled_node_is_read_only_for_the_whole_batch() {
+    let bus = Bus::new();
+    bus.plant.lock().unwrap().mode[1] = 4;
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), config()).unwrap();
+    assert!(hw.initialize().await.is_err());
+    let p = bus.plant.lock().unwrap();
+    assert_eq!(p.mode, [0, 4, 0]);
+    assert!(
+        p.tx.iter()
+            .all(|f| (0x601..=0x67f).contains(&f.id().raw()) && f.data()[0] == 0x40)
+    );
+    source.abort();
+}
+
+#[tokio::test]
+async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
+    use hex_arm::hardware::{GripperLimits, GripperTarget, ToolEncoder};
+    use hex_arm::{Description, Isometry3, ToolModel};
+    let xml = r#"<robot name="gp80"><link name="root"/><link name="finger"/>
+      <joint name="finger_joint1" type="prismatic"><parent link="root"/><child link="finger"/>
+      <axis xyz="1 0 0"/><limit lower="0" upper="0.03825" velocity="0.021" effort="20"/></joint></robot>"#;
+    let period = Duration::from_millis(4);
+    let bus = Bus::new();
+    let mut cfg = config();
+    cfg.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
+        joint_index: 0,
+        units_per_rev: -0.05,
+        offset: 0.01,
+    });
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut servo = hw.enable_hold(common::arm(), axes()).await.unwrap();
+    let limits = GripperLimits {
+        width_speed_m_s: 0.1,
+        width_acceleration_m_s2: 0.2,
+        max_torque_permille: 120,
+    };
+    assert!(
+        servo
+            .command_gripper(GripperTarget::Open, limits, period)
+            .await
+            .is_err()
+    );
+    let gripper = ToolModel::new(
+        Description::from_urdf(xml, "root", "finger").unwrap(),
+        Isometry3::identity(),
+        &[0.],
+    )
+    .unwrap();
+    servo.set_tool(Some(gripper)).unwrap();
+    assert!((servo.gripper_state().unwrap().width_m - 0.02).abs() < 1e-9);
+    let before = bus.plant.lock().unwrap().tx.len();
+    assert!(
+        servo
+            .command_gripper(GripperTarget::Width(0.08), limits, period)
+            .await
+            .is_err()
+    );
+    assert_eq!(before, bus.plant.lock().unwrap().tx.len());
+    bus.plant.lock().unwrap().abort_write_once = Some((15, 0x4581, 0));
+    assert!(
+        servo
+            .command_gripper(GripperTarget::Open, limits, period)
+            .await
+            .is_err()
+    );
+    {
+        let plant = bus.plant.lock().unwrap();
+        assert_eq!(plant.mode, [4, 4, 0]);
+        assert!(!plant.od.contains_key(&(15, 0x457a, 0)));
+    }
+    let open = servo
+        .command_gripper(GripperTarget::Open, limits, period)
+        .await
+        .unwrap();
+    assert!((open - 0.0765).abs() < 1e-12);
+    {
+        let p = bus.plant.lock().unwrap();
+        assert_eq!(p.mode, [4, 4, 1]);
+        assert_eq!(p.od[&(15, 0x4572, 0)], 120u16.to_le_bytes());
+        let velocity = f32::from_le_bytes(p.od[&(15, 0x4581, 0)][..].try_into().unwrap());
+        assert!((velocity - 0.021 / 0.05).abs() < 1e-6);
+        let raw = i32::from_le_bytes(p.od[&(15, 0x457a, 0)][..].try_into().unwrap());
+        assert_eq!(
+            raw,
+            ((0.03825_f64 - 0.01) / -0.05 * 16777216.).round() as i32
+        );
+        assert!(p.tx[before..].iter().any(|f| f.id().raw() == 0x190));
+    }
+    // The drive accepted its command, but the stationary jaws have not arrived.
+    assert!(matches!(
+        servo
+            .wait_gripper(open, 0.0001, 0.002, period, Duration::from_millis(30))
+            .await,
+        Err(hex_arm::Error::GripperTimeout { .. })
+    ));
+    assert!(servo.set_tool(None).is_err());
+    bus.plant.lock().unwrap().track_gripper = true;
+    servo
+        .wait_gripper(open, 0.0001, 0.002, period, Duration::from_secs(2))
+        .await
+        .unwrap();
+    for target in [GripperTarget::Width(0.03), GripperTarget::Closed] {
+        let width = servo.command_gripper(target, limits, period).await.unwrap();
+        let state = servo
+            .wait_gripper(width, 0.0001, 0.002, period, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!((state.width_m - width).abs() < 0.0001);
+        assert!((2.0 * servo.model().tool().unwrap().positions()[0] - width).abs() < 0.0001);
+    }
+    servo.disable_gripper(period).await.unwrap();
+    servo.set_tool(None).unwrap();
+    assert!(servo.gripper_state().is_err());
+    assert!(servo.tick().await.unwrap().at_trajectory_end);
+    drop(servo);
+    hw.disable_tool().await.unwrap();
+    assert_eq!(bus.plant.lock().unwrap().mode, [4, 4, 0]);
+    source.abort();
+}
+
+#[tokio::test]
+async fn joint_motion_confirms_tracking_and_supports_settling_timeout() {
+    use hex_arm::hardware::GoalTolerance;
+    let bus = Bus::new();
+    let mut cfg = config();
+    cfg.tool = None;
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut servo = hw.enable_hold(common::arm(), axes()).await.unwrap();
+    let limits = [AxisLimits {
+        velocity: 0.5,
+        acceleration: 1.,
+        jerk: 4.,
+    }; 2];
+    let period = Duration::from_millis(4);
+    let tolerance = GoalTolerance::default();
+    servo.move_joints(&[-0.02, 0.03], &limits).unwrap();
+    let ended = servo
+        .run_until(period, |r| r.at_trajectory_end)
+        .await
+        .unwrap();
+    assert!(!ended.at_goal(tolerance));
+    assert!(matches!(
+        servo
+            .run_until_settled(period, Duration::from_millis(30), tolerance)
+            .await,
+        Err(hex_arm::Error::MotionTimeout(_))
+    ));
+    bus.plant.lock().unwrap().track_arm = true;
+    assert!(
+        servo
+            .run_until_settled(period, Duration::from_secs(1), tolerance)
+            .await
+            .unwrap()
+            .at_goal(tolerance)
+    );
+
+    let goal = [-0.32, 0.24];
+    servo.move_joints(&goal, &limits).unwrap();
+    servo
+        .run_until(period, |report| report.reference.velocity[0].abs() > 0.08)
+        .await
+        .unwrap();
+    servo.stop(&limits).unwrap();
+    let stopped = servo
+        .run_until_settled(period, Duration::from_secs(2), tolerance)
+        .await
+        .unwrap();
+    assert!(stopped.at_goal(tolerance));
+    assert!((stopped.measured_q[0] - goal[0]).abs() > 0.1);
+    source.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires HEX_ARM_PRODUCTS with Firefly Y6 and GP80 product descriptions"]
+async fn loaded_firefly_executes_a_tcp_line_over_can() {
+    use hex_arm::hardware::{GoalTolerance, ToolEncoder};
+    use hex_arm::{ArmModel, Description, Isometry3, LinearOptions, ToolModel};
+    let products = std::path::PathBuf::from(std::env::var_os("HEX_ARM_PRODUCTS").unwrap());
+    let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6, 15]);
+    let q = [0.1, -0.5, 1.2, 0.1, -0.2, 0.2];
+    {
+        let mut p = bus.plant.lock().unwrap();
+        for (i, x) in q.iter().enumerate() {
+            p.rev[i] = x / std::f64::consts::TAU;
+        }
+        p.track_arm = true;
+    }
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = BusConfig::firefly_y6(Some(15));
+    cfg.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
+        joint_index: 0,
+        units_per_rev: 0.04,
+        offset: 0.,
+    });
+    let mut hw = ArmBus::new(bus, cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut model =
+        ArmModel::new(Description::from_product_dir(products.join("firefly_y6")).unwrap()).unwrap();
+    model.set_tool(Some(
+        ToolModel::gp80(products.join("gp80"), Isometry3::identity(), 0.).unwrap(),
+    ));
+    let axes: Vec<_> = model
+        .joints()
+        .iter()
+        .enumerate()
+        .map(|(i, j)| AxisControl {
+            joint: j.name.clone(),
+            node_id: i as u8 + 1,
+            direction: Direction::Positive,
+            zero_offset_rad: 0.,
+            raw_nm_per_nm: 1.,
+            kp_nm_per_rad: 1.,
+            kd_nm_s_per_rad: 0.1,
+        })
+        .collect();
+    assert!(
+        hw.enable_hold_limited(model.clone(), axes.clone(), &[1.0; 5])
+            .await
+            .is_err()
+    );
+    let mut servo = hw
+        .enable_hold_limited(model, axes, &[0.3; 6])
+        .await
+        .unwrap();
+    let period = Duration::from_millis(4);
+    let tolerance = GoalTolerance::default();
+    let initial = servo
+        .run_until_settled(period, Duration::from_secs(1), tolerance)
+        .await
+        .unwrap();
+    assert!(
+        initial
+            .requested_gravity_nm
+            .iter()
+            .any(|tau| tau.abs() > 0.3)
+    );
+    assert!(
+        initial
+            .commanded_gravity_nm
+            .iter()
+            .all(|tau| tau.abs() <= 0.3)
+    );
+    let mut target = servo.model().tcp_pose(&initial.measured_q).unwrap();
+    target.translation.x += 0.012;
+    let limits = [AxisLimits {
+        velocity: 0.5,
+        acceleration: 1.,
+        jerk: 4.,
+    }; 6];
+    servo
+        .move_linear(
+            target,
+            &limits,
+            IkOptions::default(),
+            LinearOptions::default(),
+            period,
+        )
+        .await
+        .unwrap();
+    let done = servo
+        .run_until_settled(period, Duration::from_secs(6), tolerance)
+        .await
+        .unwrap();
+    let tcp = servo.model().tcp_pose(&done.measured_q).unwrap();
+    assert!((tcp.translation.vector - target.translation.vector).norm() < 0.001);
+    assert!(tcp.rotation.angle_to(&target.rotation) < 0.01);
+    source.abort();
+}

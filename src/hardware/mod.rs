@@ -1,0 +1,387 @@
+//! Meow Motor transport. Commissioning only prepares PDOs. Motor mode changes
+//! are requested explicitly through the arm and gripper control interfaces.
+pub mod firefly_y6_bare;
+mod gripper;
+pub use gripper::{GripperLimits, GripperState, GripperTarget};
+mod servo;
+use crate::{Error, Result, invalid};
+use can_transport::{CanBus, CanFrame};
+use futures::future::join_all;
+pub use hex_motor::cia402::PdoProfile;
+pub use hex_motor::meow_motor::{CompressedMitMapping, MeowMotorLiveState, MeowMotorLogic};
+use hex_motor::{
+    canopen::sdo,
+    meow_motor::{
+        MeowMotorCanSettingsStatus, MeowMotorInfo, MeowMotorInitializeOptions, MeowMotorLifecycle,
+        MeowMotorManager, MeowMotorManagerOptions, SharedHostPdoConfig,
+        build_compressed_mit_setup_sdo_writes, host_tpdo_cob_id, pdo_frame_kind,
+    },
+};
+pub use servo::{AxisControl, CycleReport, Direction, GoalTolerance, Servo};
+use std::{collections::HashSet, sync::Arc};
+
+/// A separate pair of COB-IDs lets an auxiliary drive keep its own command channels.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolNode {
+    pub node_id: u8,
+    pub pdo_host_id: u8,
+    /// Optional installation calibration for one independent tool joint.
+    pub encoder: Option<ToolEncoder>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolEncoder {
+    pub joint_index: usize,
+    /// Signed joint travel per revolution of the reported output shaft (m/rev or rad/rev).
+    pub units_per_rev: f64,
+    /// Tool joint coordinate at encoder zero (m or rad).
+    pub offset: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BusConfig {
+    /// Same ordering as the URDF arm joints. One 8-byte command lane per node.
+    pub arm_nodes: Vec<u8>,
+    pub host_id: u8,
+    pub tool: Option<ToolNode>,
+    pub profile: PdoProfile,
+    pub mapping: CompressedMitMapping,
+    pub brs: bool,
+    /// Produce a heartbeat and configure the firmware's 0x1016 consumer.
+    /// False preserves existing consumer settings during commissioning.
+    pub manage_heartbeat: bool,
+}
+
+impl BusConfig {
+    pub fn firefly_y6(tool_node: Option<u8>) -> Self {
+        Self {
+            arm_nodes: vec![1, 2, 3, 4, 5, 6],
+            host_id: 0x10,
+            tool: tool_node.map(|node_id| ToolNode {
+                node_id,
+                pdo_host_id: 0x11,
+                encoder: None,
+            }),
+            profile: PdoProfile::from_event_timer_ms(4).expect("4 ms is a valid TPDO period"),
+            mapping: CompressedMitMapping {
+                torque_min: -32.,
+                torque_max: 32.,
+                kp_max: 1000.,
+                kd_max: 200.,
+                ..Default::default()
+            },
+            brs: true,
+            manage_heartbeat: false,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let n = self.arm_nodes.len();
+        if !(1..=8).contains(&n) {
+            return Err(invalid("shared arm PDO requires 1..=8 axes"));
+        }
+        let mut ids = HashSet::new();
+        for id in self.arm_nodes.iter().copied().chain([self.host_id]).chain(
+            self.tool
+                .into_iter()
+                .flat_map(|t| [t.node_id, t.pdo_host_id]),
+        ) {
+            if !(1..=127).contains(&id) || !ids.insert(id) {
+                return Err(invalid(format!(
+                    "invalid or conflicting node/producer ID {id}"
+                )));
+            }
+        }
+        build_compressed_mit_setup_sdo_writes(&self.mapping).map_err(|e| invalid(e.to_string()))?;
+        if self.mapping.kp_min != 0. || self.mapping.kd_min != 0. {
+            return Err(invalid("PD gain ranges must begin at zero"));
+        }
+        if let Some(e) = self.tool.and_then(|t| t.encoder)
+            && (!e.units_per_rev.is_finite() || e.units_per_rev == 0. || !e.offset.is_finite())
+        {
+            return Err(invalid("invalid tool encoder calibration"));
+        }
+        Ok(())
+    }
+}
+
+pub struct ArmBus {
+    bus: Arc<dyn CanBus>,
+    manager: Arc<MeowMotorManager>,
+    config: BusConfig,
+    /// Session epoch and NMT revision captured after successful initialization.
+    fences: Vec<(u64, u64)>,
+    options: MeowMotorManagerOptions,
+}
+
+impl ArmBus {
+    pub fn new(bus: Arc<dyn CanBus>, config: BusConfig) -> Result<Self> {
+        config.validate()?;
+        if (!bus.capabilities().fd && (config.brs || config.arm_nodes.len() > 1))
+            || bus.capabilities().max_dlen < config.arm_nodes.len() * 8
+        {
+            return Err(invalid("bus cannot carry the configured shared PDO"));
+        }
+        let options = MeowMotorManagerOptions {
+            heartbeat_node_id: config.host_id,
+            broadcast_heartbeat: config.manage_heartbeat,
+            auto_identify: false,
+            ..Default::default()
+        };
+        let manager = MeowMotorManager::new(bus.clone(), options.clone())?;
+        Ok(Self {
+            bus,
+            manager: Arc::new(manager),
+            config,
+            fences: Vec::new(),
+            options,
+        })
+    }
+
+    pub fn inventory(&self) -> Vec<MeowMotorInfo> {
+        self.manager.list()
+    }
+    pub fn node_status(&self, node: u8) -> Result<MeowMotorLiveState> {
+        Ok(self.manager.status(node)?)
+    }
+
+    /// Read the drive's factory calibration, including its physical-to-raw torque factor.
+    pub async fn factory_calibration(
+        &self,
+        id: u8,
+    ) -> Result<hex_motor::meow_motor::MeowFactoryCalibration> {
+        Ok(self.manager.read_factory_calibration(id).await?)
+    }
+
+    fn tool_feedback(&self, tool: &crate::ToolModel) -> Result<Option<Vec<f64>>> {
+        let Some(node) = self.config.tool else {
+            return Ok(None);
+        };
+        let Some(encoder) = node.encoder else {
+            return Ok(None);
+        };
+        let joint = tool
+            .joints()
+            .get(encoder.joint_index)
+            .ok_or_else(|| invalid("unknown tool encoder joint"))?;
+        let state = self.checked_state(self.config.arm_nodes.len(), node.node_id)?;
+        let rev = state
+            .measurements
+            .position
+            .ok_or_else(|| node_error(node.node_id, "missing tool encoder feedback"))?;
+        let q = if tool.is_gp80() {
+            encoder.gp80_position(rev, tool.gp80_joint()?, node.node_id)?
+        } else {
+            let q = encoder
+                .units_per_rev
+                .mul_add(rev.to_revolutions(), encoder.offset);
+            if !q.is_finite() {
+                return Err(invalid("non-finite tool encoder position"));
+            }
+            q.clamp(joint.lower, joint.upper)
+        };
+        if q != tool.positions()[encoder.joint_index] {
+            let mut positions = tool.positions().to_vec();
+            positions[encoder.joint_index] = q;
+            return Ok(Some(positions));
+        }
+        Ok(None)
+    }
+
+    fn update_tool(&self, model: &mut crate::ArmModel) -> Result<()> {
+        if let Some(tool) = model.tool()
+            && let Some(positions) = self.tool_feedback(tool)?
+        {
+            model
+                .tool_mut()
+                .expect("mounted tool")
+                .set_positions(&positions)?;
+        }
+        Ok(())
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.config
+            .arm_nodes
+            .iter()
+            .copied()
+            .chain(self.config.tool.map(|t| t.node_id))
+    }
+
+    /// Preflight all selected nodes before the first configuration write. The
+    /// motor driver's bounded parallel batch preserves per-node SDO ordering and
+    /// checks both PDO maps and fresh Disabled feedback after NMT Operational.
+    pub async fn initialize(&mut self) -> Result<()> {
+        let ids: Vec<_> = self.nodes().collect();
+        let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
+        batch_result(ids.iter().copied().zip(checks))?;
+        self.fences.clear();
+        let mut configs = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            if self.manager.status(id)?.lifecycle.is_ready() {
+                continue;
+            }
+            let (host_node_id, motor_slot, total_motors) = if i < self.config.arm_nodes.len() {
+                (
+                    self.config.host_id,
+                    i as u8,
+                    self.config.arm_nodes.len() as u8,
+                )
+            } else {
+                (
+                    self.config
+                        .tool
+                        .expect("auxiliary node is configured")
+                        .pdo_host_id,
+                    0,
+                    1,
+                )
+            };
+            configs.push((
+                id,
+                MeowMotorInitializeOptions {
+                    pdo_profile: self.config.profile,
+                    configure_consumer_heartbeat: self.config.manage_heartbeat,
+                    shared_host_pdo: Some(SharedHostPdoConfig {
+                        host_node_id,
+                        motor_slot,
+                        total_motors,
+                        compressed_mit_mapping: self.config.mapping,
+                    }),
+                },
+            ));
+        }
+        let results = self.manager.initialize_many_with_options(&configs).await;
+        batch_result(results)?;
+        let mut fences = Vec::with_capacity(ids.len());
+        for id in ids {
+            let s = self.manager.status(id)?;
+            if !s.lifecycle.is_ready()
+                || s.logic != Some(MeowMotorLogic::Disabled)
+                || !s.connection.online
+            {
+                return Err(node_error(
+                    id,
+                    "expected online Disabled feedback after initialization",
+                ));
+            }
+            fences.push((s.session_epoch, s.nmt_revision));
+        }
+        self.fences = fences;
+        Ok(())
+    }
+
+    async fn preflight(&self, id: u8) -> Result<()> {
+        // An SDO identity reply does not mark a node online in hex-motor.
+        // Subscribe first so a first heartbeat cannot slip between the check and wait.
+        let mut events = self.manager.subscribe_events();
+        tokio::time::timeout(self.options.nmt_confirm_timeout, async {
+            loop {
+                if self
+                    .manager
+                    .status(id)
+                    .is_ok_and(|s| s.connection.online && s.connection.last_heartbeat.is_some())
+                {
+                    break;
+                }
+                let _ = events.recv().await;
+            }
+        })
+        .await
+        .map_err(|_| node_error(id, "timed out waiting for the first heartbeat"))?;
+        let existing = self.manager.list().into_iter().find(|x| x.node_id == id);
+        if !existing.as_ref().is_some_and(|x| {
+            x.model.is_some()
+                && matches!(x.can_settings, MeowMotorCanSettingsStatus::Available(_))
+                && matches!(
+                    x.lifecycle,
+                    MeowMotorLifecycle::Initialized
+                        | MeowMotorLifecycle::Identified
+                        | MeowMotorLifecycle::NeedsReinit { .. }
+                )
+        }) {
+            self.manager.identify(id).await?;
+        }
+        let bus = self.bus.as_ref();
+        let timeout = Some(self.options.sdo_timeout);
+        let mode = sdo::upload_u8(bus, id, 0x4402, 0, timeout).await?;
+        let error = sdo::upload_u16(bus, id, 0x453F, 0, timeout).await?;
+        if mode != 0 || error != 0 {
+            return Err(node_error(
+                id,
+                format!(
+                    "configuration requires an idle drive, observed mode 0x{mode:02X}, error 0x{error:04X}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn checked_state(&self, slot: usize, id: u8) -> Result<MeowMotorLiveState> {
+        let state = self.manager.status(id)?;
+        let fresh = |t: Option<std::time::Instant>| {
+            t.is_some_and(|t| t.elapsed() <= self.options.initialized_stale_threshold)
+        };
+        if self.fences.get(slot) != Some(&(state.session_epoch, state.nmt_revision))
+            || !state.lifecycle.is_ready()
+            || !state.connection.online
+            || !fresh(state.connection.last_tpdo1)
+            || !fresh(state.connection.last_tpdo2)
+        {
+            return Err(node_error(
+                id,
+                "PDO feedback is stale or the initialized session has changed",
+            ));
+        }
+        Ok(state)
+    }
+
+    async fn send_host_pdo(&self, index: u8, data: &[u8]) -> Result<()> {
+        let id = host_tpdo_cob_id(self.config.host_id, index)?;
+        let frame = match pdo_frame_kind(data.len(), self.config.brs) {
+            can_transport::FrameKind::Fd { brs } => CanFrame::new_fd(id, data, brs)?,
+            _ => CanFrame::new_data(id, data)?,
+        };
+        self.bus.send(frame).await?;
+        Ok(())
+    }
+
+    /// Release the configured tool independently, including when no servo is running.
+    pub async fn disable_tool(&mut self) -> Result<()> {
+        let tool = self
+            .config
+            .tool
+            .ok_or_else(|| invalid("no tool node configured"))?;
+        self.manager.disable(tool.node_id).await?;
+        Ok(())
+    }
+
+    /// Explicit operator release of the arm only. Never called by tick, planning,
+    /// error handling or Drop. Each node's individual outcome is preserved.
+    pub async fn disable_arm(&mut self) -> Result<()> {
+        let nodes = &self.config.arm_nodes;
+        let results = join_all(nodes.iter().map(|&id| self.manager.disable(id))).await;
+        batch_result(nodes.iter().copied().zip(results))
+    }
+}
+
+fn batch_result<E: std::fmt::Display>(
+    results: impl IntoIterator<Item = (u8, std::result::Result<(), E>)>,
+) -> Result<()> {
+    let errors: Vec<_> = results
+        .into_iter()
+        .filter_map(|(id, r)| r.err().map(|e| (id, e.to_string())))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Batch(errors))
+    }
+}
+
+fn node_error(id: u8, message: impl Into<String>) -> Error {
+    Error::Node {
+        node: id,
+        reason: message.into(),
+    }
+}

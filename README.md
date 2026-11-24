@@ -1,0 +1,315 @@
+# hex-arm
+
+面向上层 Rust 应用的 Firefly Y6 机械臂驱动。应用可直接调用关节运动、TCP 点到点或直线运动、重力补偿保持，以及可拆卸 GP80 的开合。离线使用 `ArmModel` 规划，连接 Meow Motor 时通过 `ArmBus` 和 `Servo` 执行。每个控制周期按实测关节姿态和当前工具负载计算重力前馈，电机执行 MIT 位置与速度反馈控制。
+
+已用 Firefly Y6 v1.1.0 和 GP80 v0.2.0 的产品 URDF 核对正解、逆解与重力矩，并通过内存 CAN 测试验证六轴运动和夹爪开合。当前 Rust 驱动在实体机械臂上的带载运动仍待标定和验收。
+
+## 架构与数据流
+
+```text
+建模    机械臂 URDF → Description → ArmModel，可在法兰挂接独立的 ToolModel
+点到点  关节目标或 TCP 逆解 → Ruckig → 同步关节轨迹
+直线    TCP 直线与最短转动 → 连续种子逆解 → Ruckig 分段定时 → 路径与限位校验
+夹爪    张开、闭合或指定宽度 → GP80 电机位置模式 → 开口、速度与力矩反馈
+反馈    电机反馈（TPDO）→ hex-motor → 输出轴转数 → 实测关节位置 → 重力前馈
+下发    轨迹参考位置和速度 + Kp/Kd + 重力前馈 → 共享命令帧（压缩 MIT，RPDO）→ 各关节电机
+```
+
+例如，把夹爪的目标设在当前 TCP 沿基座 X 正向 25 mm 处，`ArmModel::plan_to` 对安装后的 TCP 求出目标关节位置，再规划各轴如何同时到达。运行时，`Servo::tick` 按经过的时间采样这条轨迹，用当前编码器读数计算支撑机械臂所需的力矩。即使实际位置还在追赶参考位置，重力补偿仍对应实际姿态。
+
+## 技术栈与依赖
+
+本库采用 Rust 2024 edition，Cargo 包名为 `hex-arm`，代码中以 `hex_arm` 导入。下表列出直接依赖的版本要求，当前解析到的精确版本见锁文件。[Cargo.toml](Cargo.toml) · [Cargo.lock](Cargo.lock)
+
+| 包及版本 | 在本库中承担的工作 |
+| --- | --- |
+| `hex-arm-dynamics` 0.1.1 | 直接计算 Firefly Y6 的法兰正解和各轴重力矩，支持指定基座重力及在法兰上合并工具与工件。 |
+| `fastrand` 2 | 在局部逆解失败后生成可复现的限位内初值。 |
+| `urdf-rs` 0.10 | 把 URDF XML 解析为连杆、关节、惯性参数、限位和随动关系。 |
+| `serde` 1、`serde_yaml` 0.9 | 用 `Deserialize` 从产品清单读取模型路径、根连杆、末端连杆和关节顺序。 |
+| `nalgebra` 0.34 | 用刚体变换和单位四元数表示位姿，用动态矩阵构造雅可比并求解逆运动学。库根也导出 `Isometry3`、`Point3` 和 `Vector3`。 |
+| `rsruckig` 3.1 | 用 Ruckig 按模型的实际轴数计算受速度、加速度和跃度约束的连续时间轨迹。 |
+| `hex-motor`，路径 `../hex-motor` | 提供 `MeowMotorManager`、CANopen 节点识别与配置、反馈解码和压缩 MIT 命令编码。锁文件记录的版本为 0.3.2。 |
+| `can-transport` 0.1.4 | 提供 `CanBus` 接口、总线能力查询和 CAN/CAN FD 帧。Linux 调试示例通过它的 `socketcan` 后端打开接口。 |
+| `tokio` 1、`futures` 0.3 | Tokio 提供异步运行时、超时和伺服定时器。`futures::future::join_all` 用于并发预检或失能多个节点。 |
+| `thiserror` 2 | 将 URDF、清单、运动学、轨迹、电机和总线错误统一为 `hex_arm::Error`，批量操作可保留逐节点失败原因。 |
+| `async-trait` 0.1（开发依赖） | 在测试中为内存总线实现异步的 `CanBus` 和 `CanRx`。开发构建另外启用 Tokio 多线程运行时，Linux 示例启用 SocketCAN。 |
+
+Firefly 的运行时使用 Rust 库，部署可以沿用现有 Cargo 和 CAN 工具链。运动学和动力学用 C++ Orocos KDL 独立核对，轨迹用上游 C++ Ruckig 的时长及中间状态做回归。逆解另与 OpenRR `k` 的雅可比求解器实测比较。应用需要环境建模、避障和多段任务编排时，可以在上层接入 MoveIt 2。[Orocos KDL](https://www.orocos.org/kdl.html) · [Ruckig](https://github.com/pantor/ruckig) · [OpenRR k](https://github.com/openrr/k) · [MoveIt 2](https://moveit.picknik.ai/main/index.html)
+
+## 源码结构
+
+| 文件 | 主要职责与入口 |
+| --- | --- |
+| [src/lib.rs](src/lib.rs) | 库的公共入口，重导出模型、求解器参数和轨迹类型，定义 `Result` 与 `Error`。本 README 也是 crate 首页文档。 |
+| [src/description.rs](src/description.rs) | `Description` 读取模型，内部的 `Tree` 校验拓扑、建立关节索引并计算各连杆的变换。`JointSpec` 保存各轴限值。 |
+| [src/model.rs](src/model.rs) | `ArmModel`、`ToolModel` 管理法兰、TCP、工具和载荷，计算正运动学、雅可比与静态重力补偿。 |
+| [src/serial.rs](src/serial.rs) | 将校验过的串联主链适配到 `hex-arm-dynamics`，缓存当前工具与工件的合并模型。 |
+| [src/ik.rs](src/ik.rs) | 定义 `CartesianTarget` 和 `IkOptions`，实现 `ArmModel::inverse`。 |
+| [src/trajectory.rs](src/trajectory.rs) | `plan_to`、`plan_joints` 将起始状态和目标交给 Ruckig，`JointTrajectory` 提供时长与采样接口。 |
+| [src/linear.rs](src/linear.rs) | `plan_linear` 生成和校验 TCP 直线运动，`LinearOptions` 指定速度与路径容差。 |
+| [src/hardware/gripper.rs](src/hardware/gripper.rs) | GP80 的开口命令、编码器反馈、到位判断和单独失能。 |
+| [src/hardware/mod.rs](src/hardware/mod.rs) | `BusConfig`、`ArmBus` 管理节点和 PDO 配置、会话与反馈检查、工具编码器和显式失能。 |
+| [src/hardware/servo.rs](src/hardware/servo.rs) | `AxisControl` 描述各轴标定，`enable_hold` 进入保持，`Servo` 处理目标变更和周期命令下发，`CycleReport` 返回本周期数据。 |
+| [src/hardware/firefly_y6_bare.rs](src/hardware/firefly_y6_bare.rs) | 封装直立空载 Firefly Y6 的增益、重力前馈限幅和规划限值，复用通用伺服实现。 |
+| [examples/plan.rs](examples/plan.rs) · [examples/commission.rs](examples/commission.rs) | 前者离线规划并输出 TCP 终点误差，后者在 Linux 上配置实际节点并读回 PDO 与 Disabled 状态。 |
+| [tests/mechanics.rs](tests/mechanics.rs) · [tests/common/mod.rs](tests/common/mod.rs) | 用内置 URDF 验证力学和规划，包括用解析解核对重力矩、用位姿的数值差分核对雅可比。 |
+| [tests/can_runtime.rs](tests/can_runtime.rs) | 用内存 CAN 总线模拟心跳、SDO 和 PDO，覆盖初始化重试、MIT 保持帧、反馈过期、工具反馈与六轴参数。 |
+| [tests/products.rs](tests/products.rs) | 使用外部产品 URDF，检查裸臂与带夹爪的 FK、重力矩、关节空间规划及 TCP 直线规划。 |
+
+## 接入项目
+
+```toml
+[dependencies]
+hex-arm = { path = "../hex-arm" }
+# 上层使用 Linux SocketCAN 时启用这个后端
+can-transport = { version = "0.1.4", features = ["socketcan"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```
+
+按当前 Cargo 配置，构建时需要同级目录 `../hex-motor`。离线规划直接调用同步 Rust 接口。真机应用另外选择实现 `CanBus` 的后端，将其作为 `Arc<dyn CanBus>` 传给 `ArmBus::new`。
+
+产品描述可放在任意路径。`Description::from_product_dir` 读取产品目录下的 `model.yaml`。以 `hex-descriptions/products/firefly_y6` 为例，本库使用以下四个字段，`urdf` 路径相对于该产品目录。
+
+```yaml
+urdf: urdf/xpkg_urdf_firefly_y6.urdf
+root_link: base_link
+tip_link: link_6
+joint_names: [joint_1, joint_2, joint_3, joint_4, joint_5, joint_6]
+```
+
+`joint_names` 必须恰好列出每个独立关节一次。关节状态、各轴运动限值和硬件标定都按此顺序排列。也可用 `Description::from_file` 或 `from_urdf` 指定根连杆和末端连杆。直接加载 URDF 时，独立关节采用从根连杆逐层遍历的顺序，可用 `ArmModel::joints()` 查看。
+
+## 模型、坐标与工具
+
+所有笛卡尔目标均在机械臂基座坐标系中表达，目标点指当前 TCP。长度用 m，角度用 rad，转动关节力矩用 N·m，移动关节的力用 N。
+
+建模时，库从根连杆开始建立父连杆在前的树，校验父子关系、关节轴、限位、质量与质心。模型支持固定、转动、连续转动和移动关节。主臂的所有活动关节都必须独立且位于基座到法兰的路径上，固定侧支也计入质量。工具有自己的关节树，`mimic` 随动关系可逐级换算为独立关节坐标的倍数与偏移。
+
+| 安装状态 | 用作 TCP 的连杆或变换 |
+| --- | --- |
+| 裸臂 | URDF 清单中的法兰 `link_6` |
+| 安装 GP80 | `link_6 → GP80/base_link → GP80/tcp`。示例按产品安装约定传入 `Isometry3::identity()`，使法兰与夹爪根坐标系重合 |
+| 其他工具或转接板 | 选该工具 URDF 的末端连杆，传入实际的法兰到工具根坐标系变换。实测 TCP 修正可通过 `ToolModel::set_tcp_offset` 设置 |
+
+GP80 的 URDF 将抓取中心放在自身根坐标系的 +Z 方向 0.13 m。产品清单将此值标为待实测。GP80 的独立坐标 `finger_joint1` 是单侧位移，全闭为零，范围为 0 至 0.03825 m，开口变化为其两倍。另一指和齿轮的姿态来自 URDF 的 `mimic` 关系。安装 GP80 后，机械臂的逆解依然输出六个关节。
+
+### 正运动学与重力补偿
+
+Firefly Y6 的六个转动关节由 `hex-arm-dynamics::ArmDynamics` 建模。`flange_pose(q)` 使用 `link_poses` 的末端结果，`tcp_pose(q)` 叠加工具安装变换、工具姿态和 TCP 修正。`jacobian(q)` 给出基座系下的几何雅可比，前三行对应 TCP 线速度，后三行对应角速度。该雅可比和逆解迭代采用双精度。具有移动关节、固定侧支或非链序关节索引的通用模型继续使用双精度树形计算。
+
+`gravity_effort(q)` 给出平衡当前姿态重力所需的各轴力矩或力。工具树按实测开度计算各连杆质心，再与工件一起换算到法兰系。Firefly 路径调用 `with_tip_payload` 合并质量与质心，调用 `gravity_torque_with` 计算重力矩。安装、拆卸、工件或开度变化时更新模型。`set_payload(mass_kg, com_tcp)` 的质心以当前 TCP 表示。默认重力为基座系 `[0, 0, -9.80665]` m/s²，倾斜安装时可用 `set_gravity` 指定实测方向。拆卸工具会同时清除抓取载荷。
+
+## 逆运动学与轨迹规划
+
+`ArmModel::inverse` 从给定关节姿态出发。`CartesianTarget::Position` 只约束 XYZ，使用雅可比的前三行。`CartesianTarget::Pose` 还将目标与当前姿态的相对旋转转为轴角误差，按 `orientation_weight_m` 加权。求解器用 Cholesky 分解求阻尼最小二乘步长，结合关节限位、回溯线搜索和自适应阻尼更新姿态。先尝试调用方初值，再按需尝试两个靠近关节区间中心的初值和四个可复现的限位内初值。这个策略参考了 TRAC-IK 处理关节限位局部极值的做法，收敛后用公开的 TCP 正解复核误差。默认容差为位置 `1e-5 m`、姿态 `1e-4 rad`，最终未收敛时 `Error::Ik` 携带位置和角度残差。[TRAC-IK 的求解策略](https://moveit.picknik.ai/main/doc/how_to_guides/trac_ik/trac_ik_tutorial.html)
+
+`plan_to` 先用起点关节位置做逆解，再调用 `plan_joints`。已有目标关节坐标时，可以直接调用 `plan_joints`。两者均从 `JointState` 的位置、速度和加速度起步，规划各轴同步到达、末态静止的关节空间点到点运动。笛卡尔目标约束的是终点，中途的 TCP 路径由各关节的同步运动决定。需要让 TCP 沿指定线段移动时，使用 `plan_linear`，几何定义参考 Pilz LIN，平移在基座系走直线，姿态沿两个四元数间的最短转动插值。规划器分段求逆解，交给本地 `rsruckig` 生成连续关节轨迹，检查关节跳变、沿途位置极值、TCP 线速度与角速度上界，并结合速度界校验整段路径的位姿偏差。`LinearOptions` 的默认路径容差为 1 mm 和 0.01 rad。不可达、超出容差或细分预算时返回错误。使用 `plan_stop` 可从给定位置、速度和加速度生成限跃度制动轨迹。环境碰撞与自碰撞检测由上层完成。[Pilz LIN](https://moveit.picknik.ai/main/doc/how_to_guides/pilz_industrial_motion_planner/pilz_industrial_motion_planner.html#the-lin-motion-command) · [MoveIt 笛卡尔路径与关节跳变](https://moveit.picknik.ai/main/api/html/classmoveit_1_1core_1_1CartesianInterpolator.html)
+
+每轴的 `AxisLimits` 指定速度、加速度和跃度（加速度对时间的变化率）。规划取请求值与 URDF 限值的交集，其中加速度还受 URDF 减速度上限约束。Ruckig 算出连续轨迹后，库检查每轴沿途的位置极值，能发现带初速度时的越限过冲。`JointTrajectory::sample(t)` 返回同一时刻所有关节的位置、速度、加速度，超出时长时返回静止终点。[urdf-rs 文档](https://docs.rs/urdf-rs/0.10.0/urdf_rs/) · [Ruckig Rust 接口](https://docs.rs/rsruckig/3.1.2/rsruckig/)
+
+下面的示例挂接 GP80 和工件，规划一次位置目标。将 `products` 指向本机的产品目录。
+
+```rust,no_run
+use hex_arm::{ArmModel, AxisLimits, CartesianTarget, Description, IkOptions,
+              Isometry3, JointState, Point3, ToolModel};
+
+fn main() -> hex_arm::Result<()> {
+    let products = std::path::Path::new("../../git_clone/hex-descriptions/products");
+    let mut arm = ArmModel::new(Description::from_product_dir(products.join("firefly_y6"))?)?;
+    let gp80 = ToolModel::gp80(products.join("gp80"), Isometry3::identity(), 0.030)?;
+    arm.set_tool(Some(gp80));
+    // 如已抓取工件，其质心以当前 TCP 为原点。
+    arm.set_payload(0.2, Point3::new(0.0, 0.0, 0.03))?;
+
+    let start = JointState::at_rest(&[0.1, -0.5, 1.2, 0.1, -0.2, 0.2]);
+    let mut xyz = Point3::from(arm.tcp_pose(&start.position)?.translation.vector);
+    xyz.x += 0.025;
+    let limits = vec![AxisLimits { velocity: 0.5, acceleration: 1.0, jerk: 4.0 }; arm.dof()];
+    let path = arm.plan_to(&start, CartesianTarget::Position(xyz), &limits, IkOptions::default())?;
+    let endpoint = path.sample(path.duration_s())?;
+    println!("q = {:?}, gravity = {:?}", endpoint.position, arm.gravity_effort(&endpoint.position)?);
+    Ok(())
+}
+```
+
+## CAN 通信与 PDO 初始化
+
+`ArmBus` 通过 CANopen 的 SDO 读写电机对象字典，通过 NMT 切换节点的通信状态。周期数据走 PDO，从电机的角度看，TPDO 发送反馈，RPDO 接收主机指令。`BusConfig::arm_nodes` 的顺序决定每轴在共享帧中的位置。通用配置接受 1～8 个关节节点，`ArmBus::new` 会校验 ID 冲突和总线帧容量。Firefly 六轴的默认配置使用 CAN FD，并启用数据段速率切换（BRS）。
+
+`ArmBus::initialize` 先并发等待所有指定节点的心跳，核对身份，并通过 SDO 读取模式和故障码。整批节点均为 Disabled 且无故障时，才调用 `MeowMotorManager::initialize_many_with_options` 配置 PDO。底层并行处理各节点。每个待配置节点先进入 NMT Pre-operational，配置 TPDO，再写入压缩 MIT 量程、零初值并配置 RPDO。驱动核对映射，进入 NMT Operational 后等待两类 TPDO 的新反馈。此时通信已就绪，电机仍处于 Disabled。
+
+批次部分失败时，`Error::Batch` 列出失败节点及原因。同一 `ArmBus` 可以重新预检，已就绪的节点会复用原配置。`inventory()` 查看识别结果，`node_status(id)` 查看单个设备的状态。初始化成功时记录每个节点的会话和 NMT 版本，后续伺服读取还会核对这些标识、在线状态及两类 TPDO 的新鲜度。
+
+Firefly 的关节节点默认为 `0x01–0x06`。使用 `BusConfig::firefly_y6(Some(0x0F))` 时，主臂和工具的主站 PDO 标识分别按 `0x10` 和 `0x11` 生成。
+
+| 方向（以电机为参照） | COB-ID | 数据与节拍 |
+| --- | --- | --- |
+| 关节或工具 → 主机，TPDO1 | `0x180 + node` | 输出轴位置、设备时间戳和力矩反馈（千分比），事件定时器 4 ms。 |
+| 关节或工具 → 主机，TPDO2 | `0x280 + node` | 模式、故障码和温度，事件定时器 20 ms。 |
+| 主机 → 六个关节，RPDO1 / RPDO2 | `0x190` / `0x290` | 运动命令每轴 8 字节，六轴共用一帧 48 字节。模式命令每轴 1 字节。 |
+| 主机 → 工具，独立 RPDO1 / RPDO2 | `0x191` / `0x291` | 工具节点独立配置。GP80 开合使用带读回校验的 SDO 配置及位置目标，六轴 MIT 指令继续通过主臂 PDO 下发。 |
+
+默认 `manage_heartbeat = false`，保留设备上现有的心跳消费者配置。启用该选项会启动主站心跳并配置设备的 `0x1016`。应用负责为同一条 CAN 线分配独占的主站 PDO 标识和心跳生产者。
+
+```rust,no_run
+#[cfg(target_os = "linux")]
+async fn prepare(signed_finger_m_per_rev: f64, finger_at_encoder_zero_m: f64)
+    -> hex_arm::Result<hex_arm::hardware::ArmBus> {
+    use std::sync::Arc;
+    use can_transport::socketcan::SocketCanBus;
+    use hex_arm::hardware::{ArmBus, BusConfig, ToolEncoder};
+    let mut config = BusConfig::firefly_y6(Some(0x0F));
+    config.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
+        joint_index: 0,
+        units_per_rev: signed_finger_m_per_rev,
+        offset: finger_at_encoder_zero_m,
+    });
+    let mut arm = ArmBus::new(Arc::new(SocketCanBus::open("can0")?), config)?;
+    arm.initialize().await?;
+    Ok(arm)
+}
+```
+
+## 运行时重力补偿与运动控制
+
+### 关节标定与使能
+
+CAN 伺服要求主臂采用转动关节，每个关节与一个电机输出轴一一对应。`AxisControl` 将 URDF 关节名绑定到节点 ID，顺序须与模型和 `BusConfig::arm_nodes` 一致。位置换算为 `q_rad = zero_offset_rad + direction × 2π × encoder_rev`，其中 `direction` 取 +1 或 −1。关节方向、零偏和基座安装方向须取自实际安装。Firefly Y6 v1.1.0 的描述清单记录了第三轴的模型零点差异，可用已知姿态和同一时刻读取的编码器值反算每个零偏。
+
+Kp 的输入单位为 N·m/rad，Kd 为 N·m·s/rad。`raw_nm_per_nm` 是实际力矩到驱动器原始力矩单位的比例，可通过 `ArmBus::factory_calibration` 读取设备提供的标定数据。通用 `ArmBus::enable_hold` 使用调用方传入的增益和标定。`enable_hold_limited` 还接受每轴实测工况适用的重力前馈上限（N·m），同时作用于首帧和后续保持与运动。带 GP80 或工件时可用这个入口配置各轴限幅。
+
+`ArmBus::enable_hold` 先用**实测姿态**预装保持目标、零目标速度和重力前馈，再通过模式帧向关节电机请求 MIT 模式。各轴都以新的 TPDO2 确认后，返回借用该总线的 `Servo`。若只有部分关节确认，可以通过 `node_status` 查看，并从 Disabled 与已进入 MIT 的混合状态重试。
+
+`ToolNode` 的 `encoder` 字段可绑定一个工具关节，将独立工具电机的实测输出轴转数按 `q = offset + units_per_rev × encoder_rev` 换算并限制在行程内。提供此标定后，伺服会在使能、规划和周期更新前刷新工具 TCP 与质心。默认使用建模时传入的工具姿态，也可用 `Servo::set_tool_positions` 提供多关节工具的测量值。GP80 的 `units_per_rev` 是带方向的**单指**位移每电机输出轴转，公开开口命令和反馈均为**两指之间的全宽**。必须实测编码器方向、比例和闭合零点。GP80 编码器超过产品行程及一个编码器计数的舍入余量时返回错误。
+
+### 目标更新与伺服周期
+
+接入上位机 GUI 时，可以让一个后台控制任务持有 `ArmBus` 和借用它的 `Servo`。界面向该任务发送操作命令，从 `CycleReport` 读取实测关节位置和速度，通过 `at_goal(tolerance)` 判断到位。后台按控制周期持续调用 `tick()`（示例为 4 ms），包括等待下一条界面指令和终点保持期间。
+
+1. `Servo::move_joints`、`move_to` 与 `stop` 从反馈读取实测关节位置与速度，取当前命令在该时刻的参考加速度作为规划起点。反馈速度由底层根据相邻的有效位置与设备时间戳估算。规划速度受 PDO 速度量程约束，整条轨迹的位置极值也须落在各轴编码量程内。新轨迹通过这些检查后才会替换当前命令，因此规划失败时原命令继续有效。
+2. `Servo::tick` 检查各轴仍处于 MIT 模式，按单调时钟采样当前命令，并用实测关节位置计算重力前馈。主机将参考位置、速度、Kp、Kd 和前馈力矩换算到电机单位，按各轴的 8 字节槽拼成一帧发送。速度和前馈力矩按各自量程限幅，位置或增益超出编码量程会返回错误。
+3. 应用可以自行调用 `tick`，也可以用 `run_until(period, predicate)` 周期运行。Tokio 定时器跳过错过的节拍，轨迹按实际经过的时间推进。到达轨迹结束时间后转入终点保持，后续每次 `tick` 继续更新重力补偿。
+
+```rust,no_run
+use std::time::Duration;
+use hex_arm::{ArmModel, AxisLimits, CartesianTarget, IkOptions,
+              hardware::{ArmBus, AxisControl, Servo}};
+
+async fn start(bus: &mut ArmBus, model: ArmModel, axes: Vec<AxisControl>)
+    -> hex_arm::Result<Servo<'_>> {
+    bus.enable_hold(model, axes).await
+}
+
+async fn track(servo: &mut Servo<'_>, target: CartesianTarget, limits: &[AxisLimits])
+    -> hex_arm::Result<()> {
+    servo.move_to(target, limits, IkOptions::default())?;
+    let report = servo.run_until_settled(Duration::from_millis(4), Duration::from_secs(10),
+                                        hex_arm::hardware::GoalTolerance::default()).await?;
+    println!("计划终点 {:?}，实测 {:?}", report.reference.position, report.measured_q);
+    Ok(())
+}
+```
+
+`CycleReport` 中的 `at_trajectory_end` 表示参考轨迹已走完或当前正在保持。判断实际到位可调用 `at_goal` 或 `run_until_settled`，二者都要求参考轨迹结束，且所有轴的实测位置误差与速度在容差内。等待到期返回 `Error::MotionTimeout`。需要平滑减速时，可发出 `stop(limits)` 并继续运行伺服直至实测停稳。`commanded_velocity_rad_s` 给出编码前的限幅速度，`requested_gravity_nm` 和 `commanded_gravity_nm` 分别给出所需与限幅后的前馈力矩。反馈过期、节点会话变化或模式异常会返回错误。实测速度超过规划上限或控制调用返回错误时，应用决定是否显式调用 `ArmBus::disable_arm` 释放主臂关节。
+
+### 带 GP80 执行直线和开合
+
+裸臂启动时用 `BusConfig::firefly_y6(None)`。接上夹爪电机后，用包含工具节点和编码器标定的配置初始化总线。已装夹爪的机械臂应在使能前用 `ArmModel::set_tool(Some(gp80))` 装入工具质量，使第一个保持帧也能补偿夹爪。已使能的通用 `Servo` 可以在保持状态下通过 `set_tool` 更新安装模型。六个主臂关节的顺序始终相同。
+
+下面的函数接收已装 GP80 并已进入 MIT 保持的 `Servo`。真机接口 `move_linear` 要求机械臂处于保持状态，且实测位置和速度满足默认到位容差。规划完成后还会复核起点和工具变换。夹爪接口使用独立电机的 Profile Position 模式，写入并回读转矩上限、速度和加减速度后提交位置目标。转矩上限是驱动器千分比，指尖夹持力需要机构和实物标定。直线规划期间和等待夹爪应答期间，库按传入的周期继续更新主臂。
+
+```rust,no_run
+use std::time::Duration;
+use hex_arm::{AxisLimits, IkOptions, Isometry3, LinearOptions, Result,
+              hardware::{GoalTolerance, GripperLimits, GripperTarget, Servo}};
+
+async fn approach_and_close(servo: &mut Servo<'_>, target: Isometry3<f64>,
+                            axes: &[AxisLimits], grip: GripperLimits) -> Result<()> {
+    let cycle = Duration::from_millis(4);
+    let timeout = Duration::from_secs(10);
+    let settled = GoalTolerance::default();
+    let open = servo.command_gripper(GripperTarget::Open, grip, cycle).await?;
+    servo.wait_gripper(open, 0.0005, 0.002, cycle, timeout).await?;
+
+    servo.run_until_settled(cycle, timeout, settled).await?;
+    servo.move_linear(target, axes, IkOptions::default(), LinearOptions::default(), cycle).await?;
+    servo.run_until_settled(cycle, timeout, settled).await?;
+
+    servo.command_gripper(GripperTarget::Closed, grip, cycle).await?;
+    Ok(())
+}
+```
+
+`GripperTarget::Width(0.030)` 指定 30 mm 全宽。闭合时遇到工件，实际开口可能大于零。`gripper_state()` 可读取实测宽度、速度和电机力矩，`wait_gripper` 等待指定宽度与速度容差，到期返回 `Error::GripperTimeout`。应用确认已抓住工件后调用 `set_payload` 写入工件质量与质心，继续按周期调用 `tick`。拆卸时在主臂保持且已放下工件后，先 `disable_gripper(cycle).await?`，再 `set_tool(None)?` 并断开工具，随后使用法兰 TCP。工具断电重连要重新初始化 CAN 会话。释放 `Servo` 后，也可通过 `ArmBus::disable_tool` 单独失能工具。
+
+### Firefly Y6 裸臂参数
+
+直立安装、法兰空载时，可通过 `hardware::firefly_y6_bare` 选用 ROS 2 替换臂的 Meow MIT 部署参数。基座系重力为 `[0, 0, -9.81]` m/s²，六轴均使用 URDF 模型计算的完整重力矩，再按各轴限幅。
+
+| 关节侧参数 | J1 | J2 | J3 | J4 | J5 | J6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kp（N·m/rad） | 100 | 100 | 150 | 110 | 80 | 80 |
+| Kd（N·m·s/rad） | 15 | 15 | 15 | 15 | 15 | 15 |
+| 重力前馈幅值上限（N·m） | 0.2 | 5 | 5 | 1 | 0.2 | 0.1 |
+
+首个保持帧及后续每个伺服帧，都取按本机标定换算的前馈上限与 PDO 量程的交集。`CycleReport` 中的力矩均为量化前的关节侧数值。压缩 MIT 帧中的 Kp、Kd 等于对应关节增益乘以 `raw_nm_per_nm × 2π`，所选 PDO 量程须能容纳这两个值。电机的总力矩和 PD 力矩额度沿用设备配置。
+
+六轴部署规划上限为 **2.010619 rad/s、0.9375 rad/s²**。裸臂模型同时将速度和加减速度约束到硬件参数 **2.234021 rad/s、1.256637 rad/s²** 与 URDF 限值的交集。调用方为 Ruckig 提供每轴跃度（rad/s³）。源仓库将这组较高的动态限值标为待实机复测。
+
+使用 `BusConfig::firefly_y6(None)` 初始化总线，然后将本机六轴的方向、零偏和力矩标定按 J1～J6 顺序传入。零偏须对应当前使用的 URDF，ROS 2 的 v2 描述满足 `q3_v2 = q3_v1 - 1.57 rad`。带夹爪时使用前面的工具模型和通用 `ArmBus::enable_hold` 入口。
+
+```rust,no_run
+use hex_arm::{CartesianTarget, Description, IkOptions, Result,
+              hardware::{ArmBus, Servo, firefly_y6_bare as bare}};
+
+async fn start_bare(bus: &mut ArmBus, description: Description, calibration: [bare::AxisCalibration; 6])
+    -> Result<Servo<'_>> {
+    bare::enable_hold(bus, description, calibration).await
+}
+
+fn move_bare(servo: &mut Servo<'_>, target: CartesianTarget, jerk_rad_s3: [f64; 6]) -> Result<f64> {
+    servo.move_to(target, &bare::planning_limits(jerk_rad_s3), IkOptions::default())
+}
+```
+
+参数来源为 `hex-arm-ros2` 的 `docs/meow_replacement_deployment_cn.md`、`docs/commissioning_evidence/2026-09-29-can2-meow-upgrade.md` 和 `src/hex_arm_moveit_config/config/joint_limits_deployment.yaml`。
+
+## 本地验证
+
+在 `hex-arm` 目录运行以下命令。力学测试使用内置 URDF，CAN 运行时测试使用内存总线。构建依赖就绪后，两者均可离线执行。README 中标记为 `rust,no_run` 的 Rust 示例也会随文档测试进行编译检查。
+
+```bash
+cargo test --locked
+```
+
+真实产品的回归用例按需启用。320 组工况的数值扫描需要系统 Python 可导入 PyKDL，可通过 `HEX_ARM_KDL_PYTHON` 指定解释器。
+
+```bash
+export HEX_ARM_PRODUCTS=/home/kk/kk_data/git_clone/hex-descriptions/products
+cargo test --locked -- --include-ignored
+```
+
+用给定的 Y6 v1.1.0 和 GP80 v0.2.0 跑过 320 组 FK 与重力矩对照，覆盖裸臂、三档开度、倾斜基座、偏心工件以及卸下夹爪。与 Orocos KDL 的最大差值为 1.11×10⁻⁷ m、3.04×10⁻⁷ rad 和 3.03×10⁻⁶ N·m。这些是同一产品描述下的数值差异，真机精度还取决于标定和模型参数。[产品回归](tests/products.rs) · [独立 KDL 计算](tests/common/kdl_reference.py)
+
+IK 对照独立运行，主库构建无需安装 `k`。两组样本种子、裸臂和带夹爪共 512 个已知可达的 XYZ 或完整位姿目标，包含零位初值和接近限位的姿态。相同七个初值和每次最多 180 步，按 10 µm、0.0001 rad 验收，当前求解器通过 512 个，OpenRR `k` 0.32.0 通过 486 个。[对照程序](tests/common/compare_ik.rs)
+
+```bash
+for seed in 17 5849; do
+  CARGO_TARGET_DIR=target/reference cargo run --release --manifest-path tests/common/Cargo.toml -- "$HEX_ARM_PRODUCTS" "$seed"
+done
+```
+
+离线规划示例读取外部产品描述。将 `products` 设为本机的实际路径，两次调用分别使用裸臂参数和挂接 GP80 的模型，输出轨迹时长、关节终点、TCP 位姿残差和起点重力矩。
+
+```bash
+products=../../git_clone/hex-descriptions/products
+cargo run --locked --example plan -- "$products/firefly_y6"
+cargo run --locked --example plan -- "$products/firefly_y6" "$products/gp80"
+```
+
+Linux 真机示例通过已配置的 SocketCAN 接口实际写入 PDO 配置，并读回各节点的反馈周期、COB-ID、编码器位置及 Disabled 状态。此处包含六个关节和节点 `0x0F` 的夹爪，省略最后一个参数时只配置六个关节。
+
+```bash
+cargo run --locked --example commission -- can0 0x0f
+```
