@@ -17,7 +17,9 @@ use hex_motor::{
         build_compressed_mit_setup_sdo_writes, host_tpdo_cob_id, pdo_frame_kind,
     },
 };
-pub use servo::{AxisControl, CycleReport, Direction, GoalTolerance, Servo};
+pub use servo::{
+    AxisControl, CycleReport, Direction, GoalTolerance, Servo, feedback_model_positions,
+};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 /// A separate pair of COB-IDs lets an auxiliary drive keep its own command channels.

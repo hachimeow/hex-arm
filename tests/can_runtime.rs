@@ -408,18 +408,128 @@ fn six_axis_description() -> hex_arm::Description {
     let mut parent = String::from("base_link");
     for i in 1..=6 {
         let velocity = if i == 1 { 0.5 } else { 6.0 };
+        let (lower, upper) = if i == 2 { (-1.57, 2.09) } else { (-3., 3.) };
         xml.push_str(&format!(
             r#"
             <link name="link_{i}"><inertial><origin xyz="1 0 0"/><mass value="1"/>
               <inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/></inertial></link>
             <joint name="joint_{i}" type="revolute"><parent link="{parent}"/>
               <child link="link_{i}"/><axis xyz="0 1 0"/>
-              <limit lower="-3" upper="3" velocity="{velocity}" effort="6"/></joint>"#
+              <limit lower="{lower}" upper="{upper}" velocity="{velocity}" effort="6"/></joint>"#
         ));
         parent = format!("link_{i}");
     }
     xml.push_str("</robot>");
     hex_arm::Description::from_urdf(&xml, "base_link", "link_6").unwrap()
+}
+
+#[tokio::test]
+async fn parked_firefly_starts_and_moves_inward_with_encoder_drift() {
+    use hex_arm::LinearOptions;
+    use hex_arm::hardware::{GoalTolerance, firefly_y6_bare as bare};
+    use std::f64::consts::TAU;
+
+    const PARKED: f64 = -1.5719;
+    let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6]);
+    bus.plant.lock().unwrap().rev[1] = 0.25;
+    let source = tokio::spawn(bus.clone().feedback());
+    let config = BusConfig::firefly_y6(None);
+    let map = config.mapping;
+    let mut hw = ArmBus::new(bus.clone(), config).unwrap();
+    hw.initialize().await.unwrap();
+    let mut calibration = [bare::AxisCalibration {
+        direction: Direction::Positive,
+        zero_offset_rad: 0.,
+        raw_nm_per_nm: 1.,
+    }; 6];
+    calibration[1].direction = Direction::Negative;
+    calibration[1].zero_offset_rad = PARKED + TAU / 4.;
+
+    let before = bus.plant.lock().unwrap().tx.len();
+    let mut outside = calibration;
+    outside[1].zero_offset_rad -= 0.001;
+    assert!(
+        bare::enable_hold(&mut hw, six_axis_description(), outside)
+            .await
+            .is_err()
+    );
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
+
+    let mut servo = bare::enable_hold(&mut hw, six_axis_description(), calibration)
+        .await
+        .unwrap();
+    let period = Duration::from_millis(4);
+    let timeout = Duration::from_secs(2);
+    let tolerance = GoalTolerance::default();
+    let boundary = [0., -1.57, 0., 0., 0., 0.];
+    {
+        let plant = bus.plant.lock().unwrap();
+        let preload = plant.tx[before..]
+            .iter()
+            .find(|f| f.id().raw() == 0x18a)
+            .unwrap();
+        let expected = CompressedMitTarget {
+            position: ((calibration[1].zero_offset_rad - boundary[1]) / TAU) as f32,
+            ..CompressedMitTarget::ZERO
+        }
+        .to_le_bytes(&map);
+        // Position occupies the last two bytes of each eight-byte joint lane.
+        assert_eq!(preload.data()[14..16], expected[6..8]);
+    }
+    let gravity = servo.model().gravity_effort(&boundary).unwrap();
+    let held = servo
+        .run_until_settled(period, timeout, tolerance)
+        .await
+        .unwrap();
+    assert_eq!(held.measured_q[1], PARKED);
+    assert_eq!(held.reference.position, boundary);
+    assert_eq!(held.requested_gravity_nm, gravity);
+    assert!(!held.at_goal(GoalTolerance {
+        position_rad: 0.0001,
+        ..tolerance
+    }));
+
+    let limits = bare::planning_limits([4.; 6]);
+    assert!(servo.move_joints(&held.measured_q, &limits).is_err());
+    servo.stop(&limits).unwrap();
+    assert!(servo.tick().await.unwrap().at_trajectory_end);
+    // A stationary line must pass the TCP recheck even with a tolerance tighter than the drift.
+    let tcp = servo.model().tcp_pose(&boundary).unwrap();
+    let line = LinearOptions {
+        orientation_tolerance_rad: 0.0002,
+        ..Default::default()
+    };
+    servo
+        .move_linear(tcp, &limits, IkOptions::default(), line, period)
+        .await
+        .unwrap();
+
+    let goal = [0., -1.5, 0., 0., 0., 0.];
+    assert!(servo.move_joints(&goal, &limits).unwrap() > 0.);
+    bus.plant.lock().unwrap().track_arm = true;
+    let reached = servo
+        .run_until_settled(period, timeout, tolerance)
+        .await
+        .unwrap();
+    assert!((reached.measured_q[1] - goal[1]).abs() <= tolerance.position_rad);
+
+    {
+        let mut plant = bus.plant.lock().unwrap();
+        plant.track_arm = false;
+        plant.rev[1] = 0.251;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let before = bus.plant.lock().unwrap().tx.len();
+    assert!(servo.tick().await.is_err());
+    assert!(servo.move_joints(&goal, &limits).is_err());
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
+    source.abort();
 }
 
 #[tokio::test]

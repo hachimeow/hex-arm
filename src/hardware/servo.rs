@@ -1,11 +1,13 @@
 use super::{ArmBus, MeowMotorLogic, node_error};
 use crate::{
-    ArmModel, AxisLimits, CartesianTarget, Error, IkOptions, Isometry3, JointState,
+    ArmModel, AxisLimits, CartesianTarget, Error, IkOptions, Isometry3, JointSpec, JointState,
     JointTrajectory, LinearOptions, Result, ToolModel, invalid,
 };
 use hex_motor::meow_motor::{CompressedMitTarget, MeowMotorMode};
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
+
+const FEEDBACK_LIMIT_TOLERANCE_RAD: f64 = 0.002;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Direction {
@@ -72,6 +74,7 @@ impl GoalTolerance {
 
 #[derive(Debug)]
 pub struct CycleReport {
+    /// Calibrated encoder positions in radians, including any excursion past a joint limit.
     pub measured_q: Vec<f64>,
     pub measured_velocity_rad_s: Vec<Option<f64>>,
     /// Desired joint state evaluated at the time of this update.
@@ -209,7 +212,8 @@ impl ArmBus {
             }
             q.push(position(a, &s)?);
         }
-        let hold = JointState::at_rest(&q);
+        let model_q = feedback_model_positions(model.joints(), &q)?;
+        let hold = JointState::at_rest(&model_q);
         let command = Command::Hold(hold.clone());
         let map = self.config.mapping;
         let raw_torque_bounds = axes
@@ -233,7 +237,7 @@ impl ArmBus {
             command,
         };
         servo
-            .transmit(hold, q, vec![None; servo.axes.len()], true)
+            .transmit(hold, q, &model_q, vec![None; servo.axes.len()], true)
             .await?;
         let mut before = Vec::with_capacity(servo.axes.len());
         for (i, a) in servo.axes.iter().enumerate() {
@@ -285,6 +289,35 @@ fn position(axis: &AxisControl, state: &super::MeowMotorLiveState) -> Result<f64
         .ok_or_else(|| node_error(axis.node_id, "missing output-shaft position"))?
         .to_revolutions();
     Ok(axis.joint_position(rev))
+}
+
+/// Convert calibrated rotary-arm feedback (radians, in model joint order) to
+/// positions for a hold or a planning start. Excursions up to 0.002 rad use
+/// the nearest joint limit. Larger excursions and non-finite readings fail.
+pub fn feedback_model_positions(joints: &[JointSpec], measured_q: &[f64]) -> Result<Vec<f64>> {
+    if joints.len() != measured_q.len() {
+        return Err(invalid(format!(
+            "expected {} arm encoder positions, received {}",
+            joints.len(),
+            measured_q.len()
+        )));
+    }
+    joints
+        .iter()
+        .zip(measured_q)
+        .map(|(joint, &q)| {
+            if !q.is_finite()
+                || q < joint.lower - FEEDBACK_LIMIT_TOLERANCE_RAD
+                || q > joint.upper + FEEDBACK_LIMIT_TOLERANCE_RAD
+            {
+                return Err(invalid(format!(
+                    "{} measured position {q} rad outside [{}, {}] rad (feedback tolerance {FEEDBACK_LIMIT_TOLERANCE_RAD} rad)",
+                    joint.name, joint.lower, joint.upper
+                )));
+            }
+            Ok(q.clamp(joint.lower, joint.upper))
+        })
+        .collect()
 }
 
 impl Servo<'_> {
@@ -369,7 +402,8 @@ impl Servo<'_> {
 
     fn start_state(&mut self) -> Result<JointState> {
         self.hardware.update_tool(&mut self.model)?;
-        let (position, v) = self.feedback()?;
+        let (measured_q, v) = self.feedback()?;
+        let position = feedback_model_positions(self.model.joints(), &measured_q)?;
         let velocity = v
             .into_iter()
             .enumerate()
@@ -445,7 +479,7 @@ impl Servo<'_> {
             ));
         }
         let tolerance = GoalTolerance::default();
-        let held = self.tick().await?;
+        let (held, start_q) = self.tick_with_model_positions().await?;
         if !held.at_goal(tolerance) {
             return Err(invalid(
                 "the arm must settle before starting a Cartesian line",
@@ -453,7 +487,7 @@ impl Servo<'_> {
         }
         // Continue the stationary hold reference from the measured position.
         // One encoder count between feedback frames is not a commanded launch velocity.
-        let start = JointState::at_rest(&held.measured_q);
+        let start = JointState::at_rest(&start_q);
         let start_tcp = self.model.tcp_pose(&start.position)?;
         let mount = self.model.flange_to_tcp();
         let model = self.model.clone();
@@ -469,14 +503,14 @@ impl Servo<'_> {
                     .map_err(|e| Error::Trajectory(e.to_string()))?
             })
             .await?;
-        let latest = self.tick().await?;
-        let tcp = self.model.tcp_pose(&latest.measured_q)?;
+        let (latest, latest_q) = self.tick_with_model_positions().await?;
+        let tcp = self.model.tcp_pose(&latest_q)?;
         if !latest.at_goal(tolerance)
             || self.model.flange_to_tcp() != mount
             || latest
                 .measured_q
                 .iter()
-                .zip(&start.position)
+                .zip(&held.measured_q)
                 .any(|(q, p)| (q - p).abs() > tolerance.position_rad)
             || (tcp.translation.vector - start_tcp.translation.vector).norm()
                 > options.position_tolerance_m
@@ -513,14 +547,19 @@ impl Servo<'_> {
 
     /// One feedback → gravity compensation → shared RPDO cycle, also at rest.
     pub async fn tick(&mut self) -> Result<CycleReport> {
+        Ok(self.tick_with_model_positions().await?.0)
+    }
+
+    async fn tick_with_model_positions(&mut self) -> Result<(CycleReport, Vec<f64>)> {
         self.hardware.update_tool(&mut self.model)?;
         let (q, v) = self.feedback()?;
+        let model_q = feedback_model_positions(self.model.joints(), &q)?;
         let (desired, done) = self.command.sample()?;
-        let report = self.transmit(desired, q, v, done).await?;
+        let report = self.transmit(desired, q, &model_q, v, done).await?;
         if done && matches!(self.command, Command::Follow { .. }) {
             self.command = Command::Hold(report.reference.clone());
         }
-        Ok(report)
+        Ok((report, model_q))
     }
 
     pub(super) async fn service_while<T>(
@@ -582,11 +621,12 @@ impl Servo<'_> {
     async fn transmit(
         &self,
         desired: JointState,
-        q: Vec<f64>,
+        measured_q: Vec<f64>,
+        model_q: &[f64],
         velocity: Vec<Option<f64>>,
         done: bool,
     ) -> Result<CycleReport> {
-        let gravity = self.model.gravity_effort(&q)?;
+        let gravity = self.model.gravity_effort(model_q)?;
         let map = &self.hardware.config.mapping;
         let mut bytes = Vec::with_capacity(self.axes.len() * 8);
         let mut applied = Vec::with_capacity(self.axes.len());
@@ -643,7 +683,7 @@ impl Servo<'_> {
         }
         self.hardware.send_host_pdo(0, &bytes).await?;
         Ok(CycleReport {
-            measured_q: q,
+            measured_q,
             measured_velocity_rad_s: velocity,
             reference: desired,
             commanded_velocity_rad_s: velocities,
@@ -651,5 +691,49 @@ impl Servo<'_> {
             commanded_gravity_nm: applied,
             at_trajectory_end: done,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_tolerance_includes_both_endpoints_and_requires_finite_feedback() {
+        let joint = JointSpec {
+            name: "joint_2".into(),
+            lower: -1.57,
+            upper: 2.09,
+            velocity: 1.,
+            acceleration: 1.,
+            deceleration: 1.,
+            jerk: 1.,
+            effort: 1.,
+        };
+        let project = |q| feedback_model_positions(std::slice::from_ref(&joint), &[q]);
+        for invalid_count in [&[][..], &[0., 0.][..]] {
+            assert!(feedback_model_positions(std::slice::from_ref(&joint), invalid_count).is_err());
+        }
+        let lower = joint.lower - 0.002;
+        let upper = joint.upper + 0.002;
+        for (q, expected) in [
+            (lower, joint.lower),
+            (joint.lower + 0.0001, joint.lower + 0.0001),
+            (joint.upper - 0.0001, joint.upper - 0.0001),
+            (upper, joint.upper),
+        ] {
+            assert_eq!(project(q).unwrap(), [expected]);
+        }
+        for q in [
+            lower.next_down(),
+            upper.next_up(),
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let error = project(q).unwrap_err().to_string();
+            assert!(error.contains("joint_2") && error.contains(&q.to_string()));
+            assert!(error.contains("[-1.57, 2.09]"));
+        }
     }
 }
