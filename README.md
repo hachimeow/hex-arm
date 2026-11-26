@@ -2,7 +2,7 @@
 
 面向上层 Rust 应用的 Firefly Y6 机械臂驱动。应用可直接调用关节运动、TCP 点到点或直线运动、重力补偿保持，以及 GP80 平行夹爪和 GR80 旋转夹爪的开合。离线使用 `ArmModel` 规划，连接 Meow Motor 时通过 `ArmBus` 和 `Servo` 执行。每个控制周期按实测关节姿态和当前工具负载计算重力前馈，电机执行 MIT 位置与速度反馈控制。
 
-已用 Firefly Y6 v1.1.0、GP80 v0.2.0 和 GR80 v0.0.1 的产品 URDF 核对正解、逆解与重力矩，并通过内存 CAN 测试验证六轴运动和夹爪开合。当前 Rust 驱动在实体机械臂上的带载运动仍待标定和验收。
+产品测试使用 Firefly Y6 v1.1.0、GP80 v0.2.0 和 GR80 v0.0.1 的 URDF，验证裸臂和带夹爪时的 TCP 点到点与直线规划。内存 CAN 测试覆盖六轴运动和夹爪开合。当前 Rust 驱动在实体机械臂上的带载运动仍待标定和验收。
 
 ## 架构与数据流
 
@@ -35,7 +35,7 @@
 | `thiserror` 2 | 将 URDF、清单、运动学、轨迹、电机和总线错误统一为 `hex_arm::Error`，批量操作可保留逐节点失败原因。 |
 | `async-trait` 0.1（开发依赖） | 在测试中为内存总线实现异步的 `CanBus` 和 `CanRx`。开发构建另外启用 Tokio 多线程运行时，Linux 示例启用 SocketCAN。 |
 
-Firefly 的运行时使用 Rust 库，部署可以沿用现有 Cargo 和 CAN 工具链。运动学和动力学用 C++ Orocos KDL 独立核对，轨迹用上游 C++ Ruckig 的时长及中间状态做回归。逆解另与 OpenRR `k` 的雅可比求解器实测比较。应用需要环境建模、避障和多段任务编排时，可以在上层接入 MoveIt 2。[Orocos KDL](https://www.orocos.org/kdl.html) · [Ruckig](https://github.com/pantor/ruckig) · [OpenRR k](https://github.com/openrr/k) · [MoveIt 2](https://moveit.picknik.ai/main/index.html)
+Firefly 的运行时使用 Rust 库，部署可以沿用现有 Cargo 和 CAN 工具链。轨迹测试使用上游 C++ Ruckig 的时长及中间状态做回归。应用需要环境建模、避障和多段任务编排时，可以在上层接入 MoveIt 2。[Ruckig](https://github.com/pantor/ruckig) · [MoveIt 2](https://moveit.picknik.ai/main/index.html)
 
 ## 源码结构
 
@@ -55,7 +55,7 @@ Firefly 的运行时使用 Rust 库，部署可以沿用现有 Cargo 和 CAN 工
 | [examples/plan.rs](examples/plan.rs) · [examples/commission.rs](examples/commission.rs) | 前者离线规划并输出 TCP 终点误差，后者在 Linux 上配置实际节点并读回 PDO 与 Disabled 状态。 |
 | [tests/mechanics.rs](tests/mechanics.rs) · [tests/common/mod.rs](tests/common/mod.rs) | 用内置 URDF 验证力学和规划，包括用解析解核对重力矩、用位姿的数值差分核对雅可比。 |
 | [tests/can_runtime.rs](tests/can_runtime.rs) | 用内存 CAN 总线模拟心跳、SDO 和 PDO，覆盖初始化重试、MIT 保持帧、反馈过期、工具反馈与六轴参数。 |
-| [tests/products.rs](tests/products.rs) | 使用外部产品 URDF，检查裸臂与带夹爪的 FK、重力矩、关节空间规划及 TCP 直线规划。 |
+| [tests/products.rs](tests/products.rs) | 使用产品 URDF 检查 GP80 开合、卸载对重力矩的影响，以及裸臂和带夹爪时的 TCP 点到点与直线规划。 |
 
 ## 接入项目
 
@@ -335,21 +335,11 @@ async fn move_bare(servo: &mut Servo<'_>, target: CartesianTarget, jerk_rad_s3: 
 cargo test --locked
 ```
 
-真实产品的回归用例按需启用。两款夹爪各 320 组工况的数值扫描需要系统 Python 可导入 PyKDL，可通过 `HEX_ARM_KDL_PYTHON` 指定解释器。
+要运行产品模型回归测试，将 `HEX_ARM_PRODUCTS` 指向含有 `firefly_y6`、`gp80` 和 `gr80` 的产品描述目录。
 
 ```bash
 export HEX_ARM_PRODUCTS=/home/kk/kk_data/git_clone/hex-descriptions/products
 cargo test --locked -- --include-ignored
-```
-
-用 Y6 v1.1.0 分别与 GP80 v0.2.0、GR80 v0.0.1 做 FK 与重力矩对照，覆盖裸臂、三档开度、倾斜基座、偏心工件以及卸下夹爪。两款模型相对 Orocos KDL 的最大位姿差值均为 1.11×10⁻⁷ m 和 3.04×10⁻⁷ rad，最大重力矩差值分别为 3.03×10⁻⁶ N·m 和 2.56×10⁻⁶ N·m。这些是同一产品描述下的数值差异，真机精度还取决于标定和模型参数。[产品回归](tests/products.rs) · [独立 KDL 计算](tests/common/kdl_reference.py)
-
-IK 对照独立运行，主库构建无需安装 `k`。两组样本种子、裸臂和带夹爪共 512 个已知可达的 XYZ 或完整位姿目标，包含零位初值和接近限位的姿态。相同七个初值和每次最多 180 步，按 10 µm、0.0001 rad 验收，当前求解器通过 512 个，OpenRR `k` 0.32.0 通过 486 个。[对照程序](tests/common/compare_ik.rs)
-
-```bash
-for seed in 17 5849; do
-  CARGO_TARGET_DIR=target/reference cargo run --release --manifest-path tests/common/Cargo.toml -- "$HEX_ARM_PRODUCTS" "$seed"
-done
 ```
 
 离线规划示例读取外部产品描述。将 `products` 设为本机的实际路径，可分别检查裸臂、GP80 和 GR80 的轨迹时长、关节终点、TCP 位姿残差和起点重力矩。
