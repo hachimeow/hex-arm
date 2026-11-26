@@ -7,7 +7,7 @@ use hex_motor::meow_motor::{CompressedMitTarget, MeowMotorMode};
 use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 
-const FEEDBACK_LIMIT_TOLERANCE_RAD: f64 = 0.002;
+const FEEDBACK_LIMIT_TOLERANCE_RAD: f64 = 0.003;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Direction {
@@ -310,7 +310,7 @@ fn position(axis: &AxisControl, state: &super::MeowMotorLiveState) -> Result<f64
 }
 
 /// Convert calibrated rotary-arm feedback (radians, in model joint order) to
-/// positions for a hold or a planning start. Excursions up to 0.002 rad use
+/// positions for a hold or a planning start. Excursions up to 0.003 rad use
 /// the nearest joint limit. Larger excursions and non-finite readings fail.
 pub fn feedback_model_positions(joints: &[JointSpec], measured_q: &[f64]) -> Result<Vec<f64>> {
     if joints.len() != measured_q.len() {
@@ -744,8 +744,8 @@ mod tests {
         for invalid_count in [&[][..], &[0., 0.][..]] {
             assert!(feedback_model_positions(std::slice::from_ref(&joint), invalid_count).is_err());
         }
-        let lower = joint.lower - 0.002;
-        let upper = joint.upper + 0.002;
+        let lower = joint.lower - 0.003;
+        let upper = joint.upper + 0.003;
         for (q, expected) in [
             (lower, joint.lower),
             (joint.lower + 0.0001, joint.lower + 0.0001),

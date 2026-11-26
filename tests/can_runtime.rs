@@ -21,6 +21,7 @@ struct Plant {
     rev: Vec<f64>,
     velocity: Vec<f64>,
     abort_write_once: Option<(u8, u16, u8)>,
+    ignore_max_torque_write_once: Option<u8>,
     od: HashMap<(u8, u16, u8), Vec<u8>>,
     tx: Vec<CanFrame>,
     track_gripper: bool,
@@ -55,6 +56,7 @@ impl Bus {
                 rev: vec![0.; nodes.len()],
                 velocity: vec![0.; nodes.len()],
                 abort_write_once: None,
+                ignore_max_torque_write_once: None,
                 od: HashMap::new(),
                 tx: Vec::new(),
                 track_gripper: false,
@@ -203,6 +205,9 @@ impl CanBus for Bus {
                     p.abort_write_once = None;
                     reply[0] = 0x80;
                     reply[4..8].copy_from_slice(&0x0800_0020u32.to_le_bytes());
+                } else if (idx, sub) == (0x4572, 0) && p.ignore_max_torque_write_once == Some(id) {
+                    p.ignore_max_torque_write_once = None;
+                    reply[0] = 0x60;
                 } else {
                     let n = 4 - ((b[0] >> 2) & 3) as usize;
                     p.od.insert((id, idx, sub), b[4..4 + n].to_vec());
@@ -222,6 +227,110 @@ fn config() -> BusConfig {
     let mut c = BusConfig::firefly_y6(Some(15));
     c.arm_nodes = vec![1, 2];
     c
+}
+
+#[tokio::test]
+async fn commissioning_applies_arm_torque_limits_by_node_id() {
+    let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6, 15]);
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = BusConfig::firefly_y6(Some(15));
+    cfg.arm_nodes.reverse();
+    let limits = [(6, 1000), (2, 180), (1, 0)];
+    for &id in bus.nodes {
+        bus.plant
+            .lock()
+            .unwrap()
+            .od
+            .insert((id, 0x4572, 0), 425u16.to_le_bytes().to_vec());
+    }
+    let mut hw = ArmBus::new_with_arm_torque_limits(bus.clone(), cfg, &limits).unwrap();
+    hw.initialize().await.unwrap();
+    let p = bus.plant.lock().unwrap();
+    for &id in bus.nodes {
+        let configured = limits.iter().find(|(node, _)| *node == id);
+        let expected = configured.map_or(425, |(_, limit)| *limit);
+        assert_eq!(p.od[&(id, 0x4572, 0)], expected.to_le_bytes());
+        let requests: Vec<_> = p
+            .tx
+            .iter()
+            .filter(|f| f.id().raw() == 0x600 + u32::from(id) && f.data()[1..4] == [0x72, 0x45, 0])
+            .map(|f| f.data()[0])
+            .collect();
+        if configured.is_some() {
+            assert_eq!(requests, [0x2b, 0x40]);
+        } else {
+            assert!(requests.is_empty());
+        }
+    }
+    assert_eq!(p.mode, [0; 7]);
+    source.abort();
+}
+
+#[tokio::test]
+async fn unconfirmed_arm_torque_limit_blocks_hold_until_initialization_succeeds() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new_with_arm_torque_limits(bus.clone(), config(), &[(2, 125)]).unwrap();
+    hw.initialize().await.unwrap();
+    {
+        let mut p = bus.plant.lock().unwrap();
+        p.od.insert((2, 0x4572, 0), 800u16.to_le_bytes().to_vec());
+        p.ignore_max_torque_write_once = Some(2);
+    }
+    let Err(hex_arm::Error::Batch(errors)) = hw.initialize().await else {
+        panic!("expected the maximum torque read-back mismatch");
+    };
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, 2);
+    assert!(hw.node_status(2).unwrap().lifecycle.is_ready());
+    let before = bus.plant.lock().unwrap().tx.len();
+    assert!(hw.enable_hold(common::arm(), axes()).await.is_err());
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
+    hw.initialize().await.unwrap();
+    assert_eq!(
+        bus.plant.lock().unwrap().od[&(2, 0x4572, 0)],
+        125u16.to_le_bytes()
+    );
+    assert!(hw.enable_hold(common::arm(), axes()).await.is_ok());
+    source.abort();
+}
+
+#[tokio::test]
+async fn failed_preflight_invalidates_previous_arm_torque_limit_confirmation() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new_with_arm_torque_limits(bus.clone(), config(), &[(2, 125)]).unwrap();
+    hw.initialize().await.unwrap();
+    // The tool rejects commissioning while the arm drives still report Disabled.
+    bus.plant.lock().unwrap().mode[2] = 1;
+    assert!(hw.initialize().await.is_err());
+    let before = bus.plant.lock().unwrap().tx.len();
+    assert!(hw.enable_hold(common::arm(), axes()).await.is_err());
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
+    source.abort();
+}
+
+#[tokio::test]
+async fn arm_torque_limits_reject_invalid_node_ids_duplicates_and_excessive_values() {
+    let bus = Bus::new();
+    let mut cfg = config();
+    cfg.arm_nodes.push(7);
+    for limits in [
+        &[(1, 1001)][..],
+        &[(1, 100), (1, 200)],
+        &[(0, 100)],
+        &[(7, 100)],
+        &[(3, 100)],
+        &[(15, 100)],
+    ] {
+        assert!(ArmBus::new_with_arm_torque_limits(bus.clone(), cfg.clone(), limits).is_err());
+    }
 }
 
 #[tokio::test]
@@ -504,7 +613,7 @@ async fn parked_firefly_starts_and_moves_inward_with_encoder_drift() {
     use hex_arm::hardware::{GoalTolerance, firefly_y6_bare as bare};
     use std::f64::consts::TAU;
 
-    const PARKED: f64 = -1.5719;
+    const PARKED: f64 = -1.5729;
     let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6]);
     bus.plant.lock().unwrap().rev[1] = 0.25;
     let source = tokio::spawn(bus.clone().feedback());

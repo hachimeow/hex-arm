@@ -14,13 +14,18 @@ use hex_motor::{
     meow_motor::{
         MeowMotorCanSettingsStatus, MeowMotorInfo, MeowMotorInitializeOptions, MeowMotorLifecycle,
         MeowMotorManager, MeowMotorManagerOptions, SharedHostPdoConfig,
-        build_compressed_mit_setup_sdo_writes, host_tpdo_cob_id, pdo_frame_kind,
+        build_compressed_mit_setup_sdo_writes, build_max_torque_sdo_write, host_tpdo_cob_id,
+        pdo_frame_kind,
     },
 };
 pub use servo::{
     AxisControl, CycleReport, Direction, GoalTolerance, Servo, feedback_model_positions,
 };
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// A separate pair of COB-IDs lets an auxiliary drive keep its own command channels.
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +116,7 @@ pub struct ArmBus {
     bus: Arc<dyn CanBus>,
     manager: Arc<MeowMotorManager>,
     config: BusConfig,
+    arm_max_torque_permille: BTreeMap<u8, u16>,
     /// Session epoch and NMT revision captured after successful initialization.
     fences: Vec<(u64, u64)>,
     options: MeowMotorManagerOptions,
@@ -118,7 +124,33 @@ pub struct ArmBus {
 
 impl ArmBus {
     pub fn new(bus: Arc<dyn CanBus>, config: BusConfig) -> Result<Self> {
+        Self::new_with_arm_torque_limits(bus, config, &[])
+    }
+
+    /// Configure drive-side total output torque ceilings for Firefly Y6 arm motors.
+    /// Each pair is (CAN node ID 1..=6, permille of that motor's peak torque 0..=1000).
+    /// Each ID must name a configured arm motor and may occur only once.
+    /// `initialize` writes and verifies the specified limits while the drives are
+    /// Disabled. Omitted motors retain their device settings.
+    pub fn new_with_arm_torque_limits(
+        bus: Arc<dyn CanBus>,
+        config: BusConfig,
+        limits_by_node: &[(u8, u16)],
+    ) -> Result<Self> {
         config.validate()?;
+        let mut arm_max_torque_permille = BTreeMap::new();
+        for &(id, limit) in limits_by_node {
+            if !(1..=6).contains(&id) || !config.arm_nodes.contains(&id) {
+                return Err(node_error(
+                    id,
+                    "expected a configured arm motor with ID 1 through 6",
+                ));
+            }
+            build_max_torque_sdo_write(limit).map_err(|e| node_error(id, e.to_string()))?;
+            if arm_max_torque_permille.insert(id, limit).is_some() {
+                return Err(node_error(id, "duplicate arm motor torque limit"));
+            }
+        }
         if (!bus.capabilities().fd && (config.brs || config.arm_nodes.len() > 1))
             || bus.capabilities().max_dlen < config.arm_nodes.len() * 8
         {
@@ -136,6 +168,7 @@ impl ArmBus {
             bus,
             manager: Arc::new(manager),
             config,
+            arm_max_torque_permille,
             fences: Vec::new(),
             options,
         })
@@ -215,10 +248,11 @@ impl ArmBus {
     /// motor driver's bounded parallel batch preserves per-node SDO ordering and
     /// checks both PDO maps and fresh Disabled feedback after NMT Operational.
     pub async fn initialize(&mut self) -> Result<()> {
+        // A failed or cancelled attempt must not authorize a hold using old confirmations.
+        self.fences.clear();
         let ids: Vec<_> = self.nodes().collect();
         let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
         batch_result(ids.iter().copied().zip(checks))?;
-        self.fences.clear();
         let mut configs = Vec::new();
         for (i, &id) in ids.iter().enumerate() {
             if self.manager.status(id)?.lifecycle.is_ready() {
@@ -256,22 +290,42 @@ impl ArmBus {
         }
         let results = self.manager.initialize_many_with_options(&configs).await;
         batch_result(results)?;
-        let mut fences = Vec::with_capacity(ids.len());
-        for id in ids {
-            let s = self.manager.status(id)?;
-            if !s.lifecycle.is_ready()
-                || s.logic != Some(MeowMotorLogic::Disabled)
-                || !s.connection.online
-            {
-                return Err(node_error(
-                    id,
-                    "expected online Disabled feedback after initialization",
-                ));
+        let fences = ids
+            .iter()
+            .map(|&id| self.disabled_session(id))
+            .collect::<Result<Vec<_>>>()?;
+        if !self.arm_max_torque_permille.is_empty() {
+            let writes = self
+                .arm_max_torque_permille
+                .iter()
+                .map(|(&id, &limit)| self.manager.set_max_torque(id, limit));
+            let results = join_all(writes).await;
+            batch_result(self.arm_max_torque_permille.keys().copied().zip(results))?;
+            for (&id, &fence) in ids.iter().zip(&fences) {
+                if self.disabled_session(id)? != fence {
+                    return Err(node_error(
+                        id,
+                        "drive session changed while setting arm torque limits",
+                    ));
+                }
             }
-            fences.push((s.session_epoch, s.nmt_revision));
         }
         self.fences = fences;
         Ok(())
+    }
+
+    fn disabled_session(&self, id: u8) -> Result<(u64, u64)> {
+        let state = self.manager.status(id)?;
+        if !state.lifecycle.is_ready()
+            || state.logic != Some(MeowMotorLogic::Disabled)
+            || !state.connection.online
+        {
+            return Err(node_error(
+                id,
+                "expected online Disabled feedback after initialization",
+            ));
+        }
+        Ok((state.session_epoch, state.nmt_revision))
     }
 
     async fn preflight(&self, id: u8) -> Result<()> {

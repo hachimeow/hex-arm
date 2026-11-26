@@ -190,7 +190,7 @@ Kp 的输入单位为 N·m/rad，Kd 为 N·m·s/rad。`raw_nm_per_nm` 是实际�
 
 `ArmBus::enable_hold` 先用**实测姿态**预装保持目标、零目标速度和重力前馈，再通过模式帧向关节电机请求 MIT 模式。各轴都以新的 TPDO2 确认后，返回借用该总线的 `Servo`。若只有部分关节确认，可以通过 `node_status` 查看，并从 Disabled 与已进入 MIT 的混合状态重试。
 
-主臂关节的编码器读数越过 URDF 上限或下限不超过 `0.002 rad`（约 0.115°）时，伺服取最近的限位作为初始保持目标，并用它计算重力补偿和运动起点。例如，下限为 `-1.57 rad` 时，实测 `-1.5719 rad` 可直接启动，并从 `-1.57 rad` 向内运动。`CycleReport::measured_q` 和到位判断使用实际读数。反馈越界超过容差或读数非有限时，伺服在发送本次控制目标前返回错误。运动目标和轨迹极值仍按 URDF 限位检查。
+主臂关节的编码器读数越过 URDF 上限或下限不超过 `0.003 rad`（约 0.172°）时，伺服取最近的限位作为初始保持目标，并用它计算重力补偿和运动起点。例如，下限为 `-1.57 rad` 时，实测 `-1.5729 rad` 可直接启动，并从 `-1.57 rad` 向内运动。`CycleReport::measured_q` 和到位判断使用实际读数。反馈越界超过容差或读数非有限时，伺服在发送本次控制目标前返回错误。运动目标和轨迹极值仍按 URDF 限位检查。
 
 `ToolNode` 的 `encoder` 字段可绑定一个工具关节，将独立工具电机的实测输出轴转数按 `q = offset + units_per_rev × encoder_rev` 换算。提供此标定后，伺服会在使能、规划和周期更新前刷新工具 TCP 与质心。默认使用建模时传入的工具姿态，也可用 `Servo::set_tool_positions` 提供多关节工具的测量值。两款夹爪都绑定 `joint_index: 0`。GP80 的比例为单指位移（m/rev），对外给出两指全宽。GR80 的比例为单爪角度（rad/rev），零偏为编码器读零时的单爪角度（rad）。方向、比例和零偏取自本机标定。两款夹爪的反馈超过产品行程及一个编码器计数的舍入余量时均返回错误。
 
@@ -286,15 +286,24 @@ async fn set_jaw_angle(servo: &mut Servo<'_>, limits: Gr80Limits) -> Result<Gr80
 | Kd（N·m·s/rad） | 15 | 15 | 15 | 15 | 15 | 15 |
 | 重力前馈幅值上限（N·m） | 0.2 | 5 | 5 | 1 | 0.2 | 0.1 |
 
-首个保持帧及后续每个伺服帧，都取按本机标定换算的前馈上限与 PDO 量程的交集。`CycleReport` 中的力矩均为量化前的关节侧数值。压缩 MIT 帧中的 Kp、Kd 等于对应关节增益乘以 `raw_nm_per_nm × 2π`，所选 PDO 量程须能容纳这两个值。电机的总力矩和 PD 力矩额度沿用设备配置。
+首个保持帧及后续每个伺服帧，都取按本机标定换算的前馈上限与 PDO 量程的交集。`CycleReport` 中的力矩均为量化前的关节侧数值。压缩 MIT 帧中的 Kp、Kd 等于对应关节增益乘以 `raw_nm_per_nm × 2π`，所选 PDO 量程须能容纳这两个值。PD 力矩额度沿用设备配置。
 
 六轴部署规划上限为 **2.010619 rad/s、0.9375 rad/s²**。裸臂模型同时将速度和加减速度约束到硬件参数 **2.234021 rad/s、1.256637 rad/s²** 与 URDF 限值的交集。调用方为 Ruckig 提供每轴跃度（rad/s³）。源仓库将这组较高的动态限值标为待实机复测。
 
 使用 `BusConfig::firefly_y6(None)` 初始化总线，然后将本机六轴的方向、零偏和力矩标定按 J1～J6 顺序传入。零偏须对应当前使用的 URDF，ROS 2 的 v2 描述满足 `q3_v2 = q3_v1 - 1.57 rad`。带夹爪时使用前面的工具模型和通用 `ArmBus::enable_hold` 入口。
 
+要限制电机内部合成的总输出力矩（PD 力矩与前馈力矩之和），在创建 `ArmBus` 时按 **CAN 节点 ID 1～6** 传入上限。取值为各电机峰值力矩的千分比 `0..=1000`。例如，`&[(0x02, 250), (0x05, 100)]` 将 J2 和 J5 分别限制在各自峰值的 25% 和 10%。未列出的电机沿用设备设置。`initialize()` 在 PDO 就绪且电机仍处于 Disabled 时，写入并回读每个指定节点的 `0x4572:00`。读写失败会返回节点 ID，排除故障后可重试初始化。要更改上限，需在失能后用新配置重新创建并初始化总线。
+
 ```rust,no_run
 use hex_arm::{CartesianTarget, Description, IkOptions, Result,
-              hardware::{ArmBus, Servo, firefly_y6_bare as bare}};
+              hardware::{ArmBus, BusConfig, Servo, firefly_y6_bare as bare}};
+
+async fn prepare_bare(transport: std::sync::Arc<dyn can_transport::CanBus>, limits_by_id: &[(u8, u16)])
+    -> Result<ArmBus> {
+    let mut bus = ArmBus::new_with_arm_torque_limits(transport, BusConfig::firefly_y6(None), limits_by_id)?;
+    bus.initialize().await?;
+    Ok(bus)
+}
 
 async fn start_bare(bus: &mut ArmBus, description: Description, calibration: [bare::AxisCalibration; 6])
     -> Result<Servo<'_>> {
