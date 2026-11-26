@@ -127,6 +127,37 @@ fn xyz_and_pose_ik_reach_installed_tcp_from_singular_seed() {
 }
 
 #[test]
+fn ik_checks_the_last_accepted_step_for_convergence_and_best_residual() {
+    let xml = r#"<robot name="slide"><link name="base"/><link name="tip"/>
+        <joint name="slide" type="prismatic"><parent link="base"/><child link="tip"/>
+        <axis xyz="1 0 0"/><limit lower="0" upper="1" effort="1" velocity="1"/>
+        </joint></robot>"#;
+    let arm = hex_arm::ArmModel::new(Description::from_urdf(xml, "base", "tip").unwrap()).unwrap();
+    let target = CartesianTarget::Position(Point3::new(0.05, 0., 0.));
+    let options = IkOptions {
+        max_iterations: 1,
+        ..IkOptions::default()
+    };
+    let q = arm.inverse(target, &[0.], options).unwrap();
+    let residual = (0.05 - arm.tcp_pose(&q).unwrap().translation.x).abs();
+    assert!((residual - 1.25e-6).abs() < 1e-9);
+
+    let strict = IkOptions {
+        position_tolerance_m: 1e-12,
+        ..options
+    };
+    let Err(hex_arm::Error::Ik {
+        position_m,
+        angle_rad,
+    }) = arm.inverse(target, &[0.], strict)
+    else {
+        panic!("expected a residual above the stricter tolerance");
+    };
+    assert!(position_m > strict.position_tolerance_m && position_m <= residual);
+    assert_eq!(angle_rad, 0.);
+}
+
+#[test]
 fn synchronized_trajectory_honors_limits_and_stays_at_the_endpoint() {
     let a = common::arm();
     let start = JointState::at_rest(&[-0.1, 0.2]);

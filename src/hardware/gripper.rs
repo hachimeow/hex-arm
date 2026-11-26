@@ -1,6 +1,9 @@
 use super::{MeowMotorLogic, Servo, ToolEncoder, node_error};
 use crate::{JointSpec, Result, ToolModel, invalid, model::GripperKind};
-use hex_motor::meow_motor::{MeowMotorMode, MeowMotorTarget, MeowProfileLimits, SignedQ8_24};
+use hex_motor::{
+    canopen::sdo,
+    meow_motor::{MeowMotorMode, MeowMotorTarget, MeowProfileLimits, SignedQ8_24},
+};
 use std::time::Duration;
 
 /// GP80 full opening, measured between the two fingers in metres.
@@ -12,7 +15,7 @@ pub enum GripperTarget {
 }
 
 /// GP80 width units refer to the motion of both fingers together. Torque is the
-/// drive's maximum torque in permille, read back before sending the position.
+/// drive's maximum torque in permille.
 #[derive(Debug, Clone, Copy)]
 pub struct GripperLimits {
     pub width_speed_m_s: f64,
@@ -162,6 +165,11 @@ impl Servo<'_> {
     /// Issue a GP80 profile-position command with a verified motor torque ceiling.
     /// Returns the accepted target width. The arm continues ticking during SDO
     /// writes and mode confirmation; the tool drive executes its own profile.
+    /// A lower ceiling takes effect first. A higher ceiling is sent only after
+    /// the new position target is read back. Dropping the future stops further
+    /// writes; the drive can continue moving with the writes already sent.
+    /// Reissuing the command reads the current ceiling and programs the full
+    /// profile and target again. Use `disable_gripper` to release the drive.
     pub async fn command_gripper(
         &mut self,
         target: GripperTarget,
@@ -186,6 +194,7 @@ impl Servo<'_> {
     }
 
     /// Command a GR80 in Profile Position and return the accepted single-jaw angle in radians.
+    /// Torque changes and cancellation follow [`Self::command_gripper`].
     pub async fn command_gr80(
         &mut self,
         target: Gr80Target,
@@ -249,14 +258,54 @@ impl Servo<'_> {
         }
         self.tick().await?;
         let manager = self.hardware.manager.clone();
+        let bus = self.hardware.bus.clone();
+        let timeout = Some(self.hardware.options.sdo_timeout);
+        let fence = self.hardware.fences[self.hardware.config.arm_nodes.len()];
         self.service_while(arm_period, async move {
-            manager.set_max_torque(id, max_torque_permille).await?;
+            let pp_display = MeowMotorMode::ProfilePosition.command_code();
+            let display = sdo::upload_u8(bus.as_ref(), id, 0x4402, 0, timeout).await?;
+            if display != 0 && display != pp_display {
+                return Err(node_error(
+                    id,
+                    format!("unexpected gripper mode 0x{display:02x}"),
+                ));
+            }
+            let current = sdo::upload_u16(bus.as_ref(), id, 0x4572, 0, timeout).await?;
+            if max_torque_permille < current {
+                manager.set_max_torque(id, max_torque_permille).await?;
+            }
             manager.set_profile_limits(id, profile).await?;
             let target = MeowMotorTarget::ProfilePosition { position };
-            if mode == pp {
+            // After an interrupted mode change, the status PDO can lag the drive.
+            // In that case preload the target and obtain a fresh mode confirmation.
+            if display == pp_display && mode == pp {
                 manager.set_target_sdo(id, target).await?;
             } else {
                 manager.set_mode_sdo(id, target).await?;
+            }
+            let observed = sdo::upload_u32(bus.as_ref(), id, 0x457A, 0, timeout).await? as i32;
+            if observed != position.raw() {
+                return Err(node_error(
+                    id,
+                    format!(
+                        "gripper target read-back mismatch: expected {}, got {observed}",
+                        position.raw()
+                    ),
+                ));
+            }
+            let confirmed = sdo::upload_u8(bus.as_ref(), id, 0x4402, 0, timeout).await?;
+            let state = manager.status(id)?;
+            if confirmed != pp_display
+                || (state.session_epoch, state.nmt_revision) != fence
+                || state.logic != Some(pp)
+            {
+                return Err(node_error(
+                    id,
+                    "gripper session or mode changed during command",
+                ));
+            }
+            if max_torque_permille > current {
+                manager.set_max_torque(id, max_torque_permille).await?;
             }
             Ok(())
         })

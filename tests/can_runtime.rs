@@ -21,11 +21,14 @@ struct Plant {
     rev: Vec<f64>,
     velocity: Vec<f64>,
     abort_write_once: Option<(u8, u16, u8)>,
-    ignore_max_torque_write_once: Option<u8>,
+    ignore_write_once: Option<(u8, u16, u8)>,
+    suppress_tool_reply: Option<(u16, bool, tokio::sync::oneshot::Sender<usize>)>,
+    suppress_tool_status: bool,
     od: HashMap<(u8, u16, u8), Vec<u8>>,
     tx: Vec<CanFrame>,
     track_gripper: bool,
     track_arm: bool,
+    suppress_position_for: Option<u8>,
 }
 impl Plant {
     fn assert_only_heartbeats_since(&self, start: usize) {
@@ -56,11 +59,14 @@ impl Bus {
                 rev: vec![0.; nodes.len()],
                 velocity: vec![0.; nodes.len()],
                 abort_write_once: None,
-                ignore_max_torque_write_once: None,
+                ignore_write_once: None,
+                suppress_tool_reply: None,
+                suppress_tool_status: false,
                 od: HashMap::new(),
                 tx: Vec::new(),
                 track_gripper: false,
                 track_arm: false,
+                suppress_position_for: None,
             }),
         })
     }
@@ -98,12 +104,16 @@ impl Bus {
                         &((plant.rev[slot] * 16777216.).round() as i32).to_le_bytes(),
                     );
                     p[4..6].copy_from_slice(&t.to_le_bytes());
-                    self.inject(0x180 + id as u16, &p, true);
-                    self.inject(
-                        0x280 + id as u16,
-                        &[plant.mode[slot], 0, 0, 30, 0, 30, 0],
-                        true,
-                    );
+                    if plant.suppress_position_for != Some(id) {
+                        self.inject(0x180 + id as u16, &p, true);
+                    }
+                    if id != 15 || !plant.suppress_tool_status {
+                        self.inject(
+                            0x280 + id as u16,
+                            &[plant.mode[slot], 0, 0, 30, 0, 30, 0],
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -205,8 +215,8 @@ impl CanBus for Bus {
                     p.abort_write_once = None;
                     reply[0] = 0x80;
                     reply[4..8].copy_from_slice(&0x0800_0020u32.to_le_bytes());
-                } else if (idx, sub) == (0x4572, 0) && p.ignore_max_torque_write_once == Some(id) {
-                    p.ignore_max_torque_write_once = None;
+                } else if p.ignore_write_once == Some((id, idx, sub)) {
+                    p.ignore_write_once = None;
                     reply[0] = 0x60;
                 } else {
                     let n = 4 - ((b[0] >> 2) & 3) as usize;
@@ -216,7 +226,18 @@ impl CanBus for Bus {
                     }
                     reply[0] = 0x60;
                 }
-                self.inject(0x580 + id as u16, &reply, false);
+                if id == 15
+                    && p.suppress_tool_reply
+                        .as_ref()
+                        .is_some_and(|(index, upload, _)| {
+                            idx == *index && (b[0] == 0x40) == *upload
+                        })
+                {
+                    let (_, _, seen) = p.suppress_tool_reply.take().unwrap();
+                    seen.send(p.tx.len()).unwrap();
+                } else {
+                    self.inject(0x580 + id as u16, &reply, false);
+                }
             }
             other => panic!("unexpected frame {other:#x}"),
         }
@@ -275,7 +296,7 @@ async fn unconfirmed_arm_torque_limit_blocks_hold_until_initialization_succeeds(
     {
         let mut p = bus.plant.lock().unwrap();
         p.od.insert((2, 0x4572, 0), 800u16.to_le_bytes().to_vec());
-        p.ignore_max_torque_write_once = Some(2);
+        p.ignore_write_once = Some((2, 0x4572, 0));
     }
     let Err(hex_arm::Error::Batch(errors)) = hw.initialize().await else {
         panic!("expected the maximum torque read-back mismatch");
@@ -478,6 +499,105 @@ async fn gravity_scales_reach_preload_and_live_frames_independently_of_pd_gains(
     source.abort();
 }
 
+#[test]
+fn cartesian_retarget_services_current_motion_and_uses_feedback_at_commit() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let bus = Bus::new();
+        let source = tokio::spawn(bus.clone().feedback());
+        let mut hw = ArmBus::new(bus.clone(), config()).unwrap();
+        hw.initialize().await.unwrap();
+        let mut servo = hw.enable_hold(common::arm(), axes()).await.unwrap();
+        let period = Duration::from_millis(4);
+        let limits = [AxisLimits {
+            velocity: 0.5,
+            acceleration: 1.,
+            jerk: 4.,
+        }; 2];
+        servo.move_joints(&[1., 0.2], &limits).unwrap();
+        let target = CartesianTarget::Pose(servo.model().tcp_pose(&[-1., 0.4]).unwrap());
+        assert!(
+            servo
+                .move_to(target, &limits, IkOptions::default(), Duration::ZERO)
+                .await
+                .is_err()
+        );
+
+        // Queue the IK job behind a gate so both build profiles exercise the waiting path.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = gate.recv();
+        });
+        ready.await.unwrap();
+        let start = bus.plant.lock().unwrap().tx.len();
+        let arm_frames = async {
+            loop {
+                let count = bus.plant.lock().unwrap().tx[start..]
+                    .iter()
+                    .filter(|f| f.id().raw() == 0x18a)
+                    .count();
+                if count >= 3 {
+                    break;
+                }
+                tokio::time::sleep(period).await;
+            }
+        };
+        tokio::select! {
+            result = servo.move_to(target, &limits, IkOptions::default(), period) =>
+                panic!("retarget completed while the planner was blocked: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(1), arm_frames) => result.unwrap(),
+        }
+        let old = servo.tick().await.unwrap();
+        assert!(!old.at_trajectory_end && old.reference.position[0] > 0.);
+
+        let drift = 0.1;
+        let mut feedback = bus.rx.subscribe();
+        let shift_and_release = async {
+            bus.plant.lock().unwrap().rev[0] = drift;
+            // Two matching position samples also let the velocity estimate return to zero.
+            let expected = ((drift * 16777216.).round() as i32).to_le_bytes();
+            for _ in 0..2 {
+                loop {
+                    let frame = feedback.recv().await.unwrap();
+                    if frame.id().raw() == 0x181 && frame.data()[..4] == expected {
+                        break;
+                    }
+                }
+            }
+            release.send(()).unwrap();
+        };
+        // Poll the retarget first to capture its seed before the encoder moves.
+        let (moved, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                biased;
+                servo.move_to(target, &limits, IkOptions::default(), period),
+                shift_and_release,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(moved.unwrap() > 0.);
+        let new = servo.tick().await.unwrap();
+        assert!((new.reference.position[0] + drift * std::f64::consts::TAU).abs() < 0.005);
+        let invalid_target = CartesianTarget::Position(Point3::new(f64::NAN, 0., 0.));
+        assert!(
+            servo
+                .move_to(invalid_target, &limits, IkOptions::default(), period)
+                .await
+                .is_err()
+        );
+        assert!(!servo.tick().await.unwrap().at_trajectory_end);
+        worker.await.unwrap();
+        source.abort();
+    });
+}
+
 #[tokio::test]
 async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
     let bus = Bus::new();
@@ -547,8 +667,10 @@ async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
             .move_to(
                 CartesianTarget::Position(Point3::new(90., 1., 6.)),
                 &limits,
-                IkOptions::default()
+                IkOptions::default(),
+                Duration::from_millis(4),
             )
+            .await
             .is_err()
     );
     assert!(servo.tick().await.unwrap().at_trajectory_end);
@@ -564,7 +686,13 @@ async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let goal = servo.model().tcp_pose(&[1.55, 0.02]).unwrap();
     let duration = servo
-        .move_to(CartesianTarget::Pose(goal), &limits, IkOptions::default())
+        .move_to(
+            CartesianTarget::Pose(goal),
+            &limits,
+            IkOptions::default(),
+            Duration::from_millis(4),
+        )
+        .await
         .unwrap();
     assert!(duration > 0.);
     assert!(!servo.tick().await.unwrap().at_trajectory_end);
@@ -681,6 +809,10 @@ async fn parked_firefly_starts_and_moves_inward_with_encoder_drift() {
     servo.stop(&limits).unwrap();
     assert!(servo.tick().await.unwrap().at_trajectory_end);
     // A stationary line must pass the TCP recheck even with a tolerance tighter than the drift.
+    servo
+        .run_until_settled(period, timeout, tolerance)
+        .await
+        .unwrap();
     let tcp = servo.model().tcp_pose(&boundary).unwrap();
     let line = LinearOptions {
         orientation_tolerance_rad: 0.0002,
@@ -851,21 +983,32 @@ async fn commissioning_an_enabled_node_is_read_only_for_the_whole_batch() {
     source.abort();
 }
 
-#[tokio::test]
-async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
-    use hex_arm::hardware::{GripperLimits, GripperTarget, ToolEncoder};
-    use hex_arm::{Description, Isometry3, ToolModel};
+fn gp80_fixture() -> (BusConfig, hex_arm::ToolModel) {
+    use hex_arm::{Description, Isometry3, ToolModel, hardware::ToolEncoder};
     let xml = r#"<robot name="gp80"><link name="root"/><link name="finger"/>
       <joint name="finger_joint1" type="prismatic"><parent link="root"/><child link="finger"/>
       <axis xyz="1 0 0"/><limit lower="0" upper="0.03825" velocity="0.021" effort="20"/></joint></robot>"#;
-    let period = Duration::from_millis(4);
-    let bus = Bus::new();
     let mut cfg = config();
     cfg.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
         joint_index: 0,
         units_per_rev: -0.05,
         offset: 0.01,
     });
+    let gripper = ToolModel::new(
+        Description::from_urdf(xml, "root", "finger").unwrap(),
+        Isometry3::identity(),
+        &[0.],
+    )
+    .unwrap();
+    (cfg, gripper)
+}
+
+#[tokio::test]
+async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
+    use hex_arm::hardware::{GripperLimits, GripperTarget};
+    let period = Duration::from_millis(4);
+    let bus = Bus::new();
+    let (cfg, gripper) = gp80_fixture();
     let source = tokio::spawn(bus.clone().feedback());
     let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
     hw.initialize().await.unwrap();
@@ -881,12 +1024,6 @@ async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
             .await
             .is_err()
     );
-    let gripper = ToolModel::new(
-        Description::from_urdf(xml, "root", "finger").unwrap(),
-        Isometry3::identity(),
-        &[0.],
-    )
-    .unwrap();
     servo.set_tool(Some(gripper)).unwrap();
     assert!((servo.gripper_state().unwrap().width_m - 0.02).abs() < 1e-9);
     let before = bus.plant.lock().unwrap().tx.len();
@@ -1091,6 +1228,67 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
 }
 
 #[tokio::test]
+async fn arrival_requires_new_position_feedback_from_every_axis_after_the_endpoint() {
+    use hex_arm::hardware::GoalTolerance;
+    let bus = Bus::new();
+    let mut cfg = config();
+    cfg.tool = None;
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut servo = hw.enable_hold(common::arm(), axes()).await.unwrap();
+    let period = Duration::from_millis(4);
+    let timeout = Duration::from_secs(1);
+    let tolerance = GoalTolerance::default();
+    servo
+        .run_until_settled(period, timeout, tolerance)
+        .await
+        .unwrap();
+
+    // A stationary stop has the same endpoint as the previous hold. Its last
+    // in-tolerance samples cannot confirm the new command.
+    let limits = [AxisLimits {
+        velocity: 0.5,
+        acceleration: 1.,
+        jerk: 4.,
+    }; 2];
+    servo.stop(&limits).unwrap();
+    {
+        let mut plant = bus.plant.lock().unwrap();
+        plant.suppress_position_for = Some(1);
+        plant.rev[0] = 0.1;
+    }
+    let first = servo.tick().await.unwrap();
+    assert!(first.at_trajectory_end);
+    assert!(!first.has_endpoint_feedback);
+    assert!(!first.at_goal(tolerance));
+    // Other nodes continue publishing during the wait. The frozen axis first
+    // prevents arrival through the endpoint fence, then triggers a stale error.
+    assert!(matches!(
+        servo
+            .run_until_settled(period, Duration::from_millis(80), tolerance)
+            .await,
+        Err(hex_arm::Error::Node { node: 1, .. })
+    ));
+    assert_eq!(&bus.plant.lock().unwrap().mode[..2], &[4, 4]);
+
+    bus.plant.lock().unwrap().suppress_position_for = None;
+    // Give the bus time to publish and rebuild its velocity estimate after the gap.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let displaced = servo.tick().await.unwrap();
+    assert!(displaced.has_endpoint_feedback);
+    assert!((displaced.measured_q[0] + 0.1 * std::f64::consts::TAU).abs() < 1e-5);
+    assert!(!displaced.at_goal(tolerance));
+    bus.plant.lock().unwrap().rev[0] = 0.;
+    let settled = servo
+        .run_until_settled(period, timeout, tolerance)
+        .await
+        .unwrap();
+    assert!(settled.at_goal(tolerance));
+    source.abort();
+}
+
+#[tokio::test]
 async fn joint_motion_confirms_tracking_and_supports_settling_timeout() {
     use hex_arm::hardware::GoalTolerance;
     let bus = Bus::new();
@@ -1238,5 +1436,182 @@ async fn loaded_firefly_executes_a_tcp_line_over_can() {
     let tcp = servo.model().tcp_pose(&done.measured_q).unwrap();
     assert!((tcp.translation.vector - target.translation.vector).norm() < 0.001);
     assert!(tcp.rotation.angle_to(&target.rotation) < 0.01);
+    source.abort();
+}
+
+#[tokio::test]
+async fn gripper_retargets_under_the_lower_ceiling_across_cancellation_and_retry() {
+    use GripperTarget::{Closed, Open};
+    use hex_arm::hardware::{GripperLimits, GripperTarget, Servo};
+
+    // Apply the selected SDO but withhold its reply. Drop the command after
+    // seeing a subsequent main-arm PDO while the operation is still pending.
+    async fn cancel_at(
+        servo: &mut Servo<'_>,
+        bus: &Bus,
+        target: GripperTarget,
+        limits: GripperLimits,
+        index: u16,
+        upload: bool,
+    ) {
+        let (seen, received) = tokio::sync::oneshot::channel();
+        bus.plant.lock().unwrap().suppress_tool_reply = Some((index, upload, seen));
+        let period = Duration::from_millis(4);
+        tokio::select! {
+            result = servo.command_gripper(target, limits, period) => {
+                panic!("command finished before cancellation at {index:#06x}: {result:?}");
+            }
+            () = async {
+                let offset = received.await.unwrap();
+                loop {
+                    if bus.plant.lock().unwrap().tx[offset..].iter().any(|f| f.id().raw() == 0x18a) {
+                        break;
+                    }
+                    tokio::time::sleep(period).await;
+                }
+            } => {}
+        }
+    }
+
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let (cfg, tool) = gp80_fixture();
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut arm = common::arm();
+    arm.set_tool(Some(tool));
+    let mut servo = hw.enable_hold(arm, axes()).await.unwrap();
+    let low = GripperLimits {
+        width_speed_m_s: 0.1,
+        width_acceleration_m_s2: 0.2,
+        max_torque_permille: 100,
+    };
+    let high = GripperLimits {
+        max_torque_permille: 500,
+        ..low
+    };
+    let period = Duration::from_millis(4);
+    let closed = (0.2_f64 * 16777216.).round() as i32;
+    let open = ((0.03825_f64 - 0.01) / -0.05 * 16777216.).round() as i32;
+    let check = |target: i32, ceiling: u16| {
+        let plant = bus.plant.lock().unwrap();
+        assert_eq!(plant.od[&(15, 0x457a, 0)], target.to_le_bytes());
+        assert_eq!(plant.od[&(15, 0x4572, 0)], ceiling.to_le_bytes());
+    };
+    servo.command_gripper(Closed, low, period).await.unwrap();
+
+    cancel_at(&mut servo, &bus, Open, high, 0x4581, false).await;
+    check(closed, 100);
+    bus.plant.lock().unwrap().ignore_write_once = Some((15, 0x457a, 0));
+    let error = servo.command_gripper(Open, high, period).await.unwrap_err();
+    assert!(error.to_string().contains("target read-back mismatch"));
+    check(closed, 100);
+
+    cancel_at(&mut servo, &bus, Open, high, 0x457a, true).await;
+    check(open, 100);
+    cancel_at(&mut servo, &bus, Open, high, 0x4572, false).await;
+    check(open, 500);
+
+    // After the unacknowledged increase, a retry reads the drive's actual
+    // ceiling. A subsequent reduction must take effect before the new target.
+    cancel_at(&mut servo, &bus, Closed, low, 0x4581, false).await;
+    check(open, 100);
+    let offset = bus.plant.lock().unwrap().tx.len();
+    servo.command_gripper(Closed, low, period).await.unwrap();
+    check(closed, 100);
+    let plant = bus.plant.lock().unwrap();
+    let torque_requests: Vec<_> = plant.tx[offset..]
+        .iter()
+        .filter(|f| f.id().raw() == 0x60f && f.data()[1..4] == [0x72, 0x45, 0])
+        .map(|f| f.data()[0])
+        .collect();
+    assert_eq!(torque_requests, [0x40]); // Unchanged ceiling was read once.
+    source.abort();
+}
+
+#[tokio::test]
+async fn gripper_confirms_drive_mode_when_the_displayed_pdo_lags() {
+    use hex_arm::hardware::{GripperLimits, GripperTarget};
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let (cfg, tool) = gp80_fixture();
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut arm = common::arm();
+    arm.set_tool(Some(tool));
+    let mut servo = hw.enable_hold(arm, axes()).await.unwrap();
+    let period = Duration::from_millis(4);
+    let low = GripperLimits {
+        width_speed_m_s: 0.1,
+        width_acceleration_m_s2: 0.2,
+        max_torque_permille: 100,
+    };
+    let high = GripperLimits {
+        max_torque_permille: 500,
+        ..low
+    };
+    servo
+        .command_gripper(GripperTarget::Closed, low, period)
+        .await
+        .unwrap();
+
+    // The next command has written its target when the drive leaves PP. The
+    // host still sees its last PP status while completing the target upload.
+    let (seen, received) = tokio::sync::oneshot::channel();
+    {
+        let mut plant = bus.plant.lock().unwrap();
+        plant.suppress_tool_status = true;
+        plant.suppress_tool_reply = Some((0x457a, true, seen));
+    }
+    let disturb = async {
+        tokio::time::timeout(Duration::from_secs(1), received)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut plant = bus.plant.lock().unwrap();
+        plant.mode[2] = 0;
+        let mut reply = [0x43, 0x7a, 0x45, 0, 0, 0, 0, 0];
+        reply[4..].copy_from_slice(&plant.od[&(15, 0x457a, 0)]);
+        bus.inject(0x58f, &reply, false);
+    };
+    let ((), result) = tokio::join!(
+        disturb,
+        servo.command_gripper(GripperTarget::Open, high, period)
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("gripper session or mode changed")
+    );
+    assert_eq!(
+        bus.plant.lock().unwrap().od[&(15, 0x4572, 0)],
+        100u16.to_le_bytes()
+    );
+
+    // Immediate retry must select the enable path from the actual Disabled
+    // register. Release its reply and allow the fresh confirmation PDO.
+    let (seen, received) = tokio::sync::oneshot::channel();
+    bus.plant.lock().unwrap().suppress_tool_reply = Some((0x4401, false, seen));
+    let confirm = async {
+        tokio::time::timeout(Duration::from_secs(1), received)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut plant = bus.plant.lock().unwrap();
+        assert_eq!(plant.mode[2], 1);
+        assert_eq!(plant.od[&(15, 0x4572, 0)], 100u16.to_le_bytes());
+        plant.suppress_tool_status = false;
+        bus.inject(0x58f, &[0x60, 1, 0x44, 0, 0, 0, 0, 0], false);
+    };
+    let ((), result) = tokio::join!(
+        confirm,
+        servo.command_gripper(GripperTarget::Open, high, period)
+    );
+    result.unwrap();
+    assert_eq!(
+        bus.plant.lock().unwrap().od[&(15, 0x4572, 0)],
+        500u16.to_le_bytes()
+    );
     source.abort();
 }

@@ -93,6 +93,20 @@ impl ArmModel {
         let flange_to_tcp = self.flange_to_tcp();
         let mut best_cost = f64::INFINITY;
         let mut best_q = bounded.clone();
+        let mut check_candidate = |q: &[f64], cost: f64, pos: f64, angle: f64| -> Result<bool> {
+            if cost < best_cost {
+                best_cost = cost;
+                best_q.copy_from_slice(q);
+            }
+            if pos <= options.position_tolerance_m && angle <= options.orientation_tolerance_rad {
+                // Serial FK uses f32, so verify the pose that callers will observe.
+                let (_, actual_pos, actual_angle) =
+                    target.error(self.tcp_pose(q)?, options.orientation_weight_m);
+                return Ok(actual_pos <= options.position_tolerance_m
+                    && actual_angle <= options.orientation_tolerance_rad);
+            }
+            Ok(false)
+        };
         // Try the measured branch first. A deterministic interior seed can leave
         // a singular fully extended or folded starting configuration.
         // Bounded restarts explore other joint-limit basins after the local seeds
@@ -128,26 +142,14 @@ impl ArmModel {
                 }
             }
             let mut damping = options.initial_damping;
+            let mut frames = self.tree.frames(&q, false)?;
+            let mut tcp = frames[self.tree.tip] * flange_to_tcp;
+            let (mut error, pos, angle) = target.error(tcp, options.orientation_weight_m);
+            let mut cost = error.norm_squared();
+            if check_candidate(&q, cost, pos, angle)? {
+                return Ok(q);
+            }
             for _ in 0..options.max_iterations {
-                let frames = self.tree.frames(&q, false)?;
-                let tcp = frames[self.tree.tip] * flange_to_tcp;
-                let (error, pos, angle) = target.error(tcp, options.orientation_weight_m);
-                if pos <= options.position_tolerance_m && angle <= options.orientation_tolerance_rad
-                {
-                    // Verify the externally visible pose as well: serial FK is f32.
-                    let (_, actual_pos, actual_angle) =
-                        target.error(self.tcp_pose(&q)?, options.orientation_weight_m);
-                    if actual_pos <= options.position_tolerance_m
-                        && actual_angle <= options.orientation_tolerance_rad
-                    {
-                        return Ok(q);
-                    }
-                }
-                let cost = error.norm_squared();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_q.clone_from(&q);
-                }
                 let mut jac = self
                     .jacobian_at(&frames, tcp.translation.vector)
                     .rows(0, error.len())
@@ -180,13 +182,20 @@ impl ArmModel {
                         .enumerate()
                         .map(|(i, j)| (q[i] + scale * delta[i]).clamp(j.lower, j.upper))
                         .collect();
-                    let frames = self.tree.frames(&candidate, false)?;
-                    let (next, _, _) = target.error(
-                        frames[self.tree.tip] * flange_to_tcp,
-                        options.orientation_weight_m,
-                    );
-                    if next.norm_squared() < cost {
+                    let next_frames = self.tree.frames(&candidate, false)?;
+                    let next_tcp = next_frames[self.tree.tip] * flange_to_tcp;
+                    let (next_error, pos, angle) =
+                        target.error(next_tcp, options.orientation_weight_m);
+                    let next_cost = next_error.norm_squared();
+                    if next_cost < cost {
+                        if check_candidate(&candidate, next_cost, pos, angle)? {
+                            return Ok(candidate);
+                        }
                         q = candidate;
+                        frames = next_frames;
+                        tcp = next_tcp;
+                        error = next_error;
+                        cost = next_cost;
                         improved = true;
                         break;
                     }

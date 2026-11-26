@@ -116,6 +116,7 @@ pub struct ArmBus {
     bus: Arc<dyn CanBus>,
     manager: Arc<MeowMotorManager>,
     config: BusConfig,
+    position_feedback_max_age: Duration,
     arm_max_torque_permille: BTreeMap<u8, u16>,
     /// Session epoch and NMT revision captured after successful initialization.
     fences: Vec<(u64, u64)>,
@@ -164,10 +165,13 @@ impl ArmBus {
             ..Default::default()
         };
         let manager = MeowMotorManager::new(bus.clone(), options.clone())?;
+        let position_feedback_max_age =
+            position_feedback_max_age(config.profile, options.initialized_stale_threshold);
         Ok(Self {
             bus,
             manager: Arc::new(manager),
             config,
+            position_feedback_max_age,
             arm_max_torque_permille,
             fences: Vec::new(),
             options,
@@ -376,19 +380,25 @@ impl ArmBus {
 
     fn checked_state(&self, slot: usize, id: u8) -> Result<MeowMotorLiveState> {
         let state = self.manager.status(id)?;
-        let fresh = |t: Option<std::time::Instant>| {
-            t.is_some_and(|t| t.elapsed() <= self.options.initialized_stale_threshold)
-        };
         if self.fences.get(slot) != Some(&(state.session_epoch, state.nmt_revision))
             || !state.lifecycle.is_ready()
             || !state.connection.online
-            || !fresh(state.connection.last_tpdo1)
-            || !fresh(state.connection.last_tpdo2)
+            || state
+                .connection
+                .last_tpdo2
+                .is_none_or(|t| t.elapsed() > self.options.initialized_stale_threshold)
         {
             return Err(node_error(
                 id,
                 "PDO feedback is stale or the initialized session has changed",
             ));
+        }
+        if state
+            .connection
+            .last_tpdo1
+            .is_none_or(|t| t.elapsed() > self.position_feedback_max_age)
+        {
+            return Err(node_error(id, "TPDO1 position feedback is stale"));
         }
         Ok(state)
     }
@@ -440,5 +450,32 @@ fn node_error(id: u8, message: impl Into<String>) -> Error {
     Error::Node {
         node: id,
         reason: message.into(),
+    }
+}
+
+fn position_feedback_max_age(
+    profile: PdoProfile,
+    initialized_stale_threshold: Duration,
+) -> Duration {
+    let period = Duration::from_millis(u64::from(profile.event_timer_ms()));
+    (3 * period).min(initialized_stale_threshold)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_feedback_age_tracks_profile_period_and_session_timeout() {
+        let session_timeout = MeowMotorManagerOptions::default().initialized_stale_threshold;
+        for (period_ms, expected_age_ms) in
+            [(1, 3), (4, 12), (20, 60), (66, 198), (67, 200), (100, 200)]
+        {
+            let profile = PdoProfile::from_event_timer_ms(period_ms).unwrap();
+            assert_eq!(
+                position_feedback_max_age(profile, session_timeout),
+                Duration::from_millis(expected_age_ms)
+            );
+        }
     }
 }

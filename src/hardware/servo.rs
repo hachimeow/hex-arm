@@ -88,12 +88,17 @@ pub struct CycleReport {
     /// The time profile has reached its endpoint. Tracking error can be evaluated
     /// by comparing measured_q and reference.position.
     pub at_trajectory_end: bool,
+    /// Every arm axis supplied fresh position feedback after the first endpoint
+    /// command frame was sent. Evaluated for the measurements in this report.
+    pub has_endpoint_feedback: bool,
 }
 
 impl CycleReport {
-    /// True once the profile has ended and every joint is within both tolerances.
+    /// Whether this cycle observed every joint within both tolerances on fresh
+    /// position feedback received after the endpoint frame.
     pub fn at_goal(&self, tolerance: GoalTolerance) -> bool {
         self.at_trajectory_end
+            && self.has_endpoint_feedback
             && tolerance.validate().is_ok()
             && self
                 .reference
@@ -106,6 +111,12 @@ impl CycleReport {
                 .iter()
                 .all(|v| v.is_some_and(|v| v.abs() <= tolerance.velocity_rad_s))
     }
+}
+
+struct ArmFeedback {
+    position: Vec<f64>,
+    velocity: Vec<Option<f64>>,
+    oldest_position_at: Instant,
 }
 
 enum Command {
@@ -136,6 +147,7 @@ pub struct Servo<'a> {
     gravity_scale: Vec<f64>,
     raw_torque_bounds: Vec<(f64, f64)>,
     command: Command,
+    endpoint_sent_at: Option<Instant>,
     bare_flange_only: bool,
 }
 
@@ -250,6 +262,7 @@ impl ArmBus {
             raw_torque_bounds,
             bare_flange_only,
             command,
+            endpoint_sent_at: None,
         };
         if let Some(scale) = gravity_scale {
             servo.set_gravity_scale(scale)?;
@@ -270,6 +283,7 @@ impl ArmBus {
         }
         let modes = vec![MeowMotorMode::Mit.command_code(); servo.axes.len()];
         servo.hardware.send_host_pdo(1, &modes).await?;
+        servo.endpoint_sent_at = Some(Instant::now());
         let deadline = Instant::now() + servo.hardware.options.mode_confirm_timeout;
         loop {
             let mut pending = Vec::new();
@@ -409,9 +423,10 @@ impl Servo<'_> {
             .transpose()
     }
 
-    fn feedback(&self) -> Result<(Vec<f64>, Vec<Option<f64>>)> {
+    fn feedback(&self) -> Result<ArmFeedback> {
         let mut q = Vec::with_capacity(self.axes.len());
         let mut v = Vec::with_capacity(self.axes.len());
+        let mut oldest_position_at = Instant::now();
         for (i, a) in self.axes.iter().enumerate() {
             let s = self.hardware.checked_state(i, a.node_id)?;
             if s.logic != Some(MeowMotorLogic::Enabled(MeowMotorMode::Mit)) {
@@ -421,20 +436,30 @@ impl Servo<'_> {
                 ));
             }
             q.push(position(a, &s)?);
+            let received = s
+                .connection
+                .last_tpdo1
+                .ok_or_else(|| node_error(a.node_id, "missing position feedback timestamp"))?;
+            oldest_position_at = oldest_position_at.min(received);
             v.push(
                 s.measurements
                     .velocity_rev_per_s
                     .map(|x| x * TAU * a.direction.sign()),
             );
         }
-        Ok((q, v))
+        Ok(ArmFeedback {
+            position: q,
+            velocity: v,
+            oldest_position_at,
+        })
     }
 
     fn start_state(&mut self) -> Result<JointState> {
         self.hardware.update_tool(&mut self.model)?;
-        let (measured_q, v) = self.feedback()?;
-        let position = feedback_model_positions(self.model.joints(), &measured_q)?;
-        let velocity = v
+        let feedback = self.feedback()?;
+        let position = feedback_model_positions(self.model.joints(), &feedback.position)?;
+        let velocity = feedback
+            .velocity
             .into_iter()
             .enumerate()
             .map(|(i, x)| {
@@ -479,17 +504,36 @@ impl Servo<'_> {
         self.follow(path)
     }
 
-    /// Plan to a Cartesian endpoint before replacing the active command.
-    pub fn move_to(
+    /// Solve the Cartesian endpoint on a worker while servicing the current
+    /// command at `period`. Start the new joint trajectory from feedback at
+    /// commit time. Dropping the future leaves the current command in effect.
+    pub async fn move_to(
         &mut self,
         target: CartesianTarget,
         limits: &[AxisLimits],
         ik: IkOptions,
+        period: Duration,
     ) -> Result<f64> {
+        if period.is_zero() {
+            return Err(invalid("servo period must be positive"));
+        }
+        let seed = self.start_state()?.position;
+        let limits = self.wire_limits(limits)?;
+        let mount = self.model.flange_to_tcp();
+        let model = self.model.clone();
+        let planner = tokio::task::spawn_blocking(move || model.inverse(target, &seed, ik));
+        let goal = self
+            .service_while(period, async {
+                planner
+                    .await
+                    .map_err(|e| Error::Trajectory(e.to_string()))?
+            })
+            .await?;
         let start = self.start_state()?;
-        let path = self
-            .model
-            .plan_to(&start, target, &self.wire_limits(limits)?, ik)?;
+        if self.model.flange_to_tcp() != mount {
+            return Err(invalid("tool moved while solving the Cartesian endpoint"));
+        }
+        let path = self.model.plan_joints(&start, &goal, &limits)?;
         self.follow(path)
     }
 
@@ -572,6 +616,7 @@ impl Servo<'_> {
             trajectory,
             since: Instant::now(),
         };
+        self.endpoint_sent_at = None;
         Ok(duration)
     }
 
@@ -582,13 +627,26 @@ impl Servo<'_> {
 
     async fn tick_with_model_positions(&mut self) -> Result<(CycleReport, Vec<f64>)> {
         self.hardware.update_tool(&mut self.model)?;
-        let (q, v) = self.feedback()?;
-        let model_q = feedback_model_positions(self.model.joints(), &q)?;
+        let feedback = self.feedback()?;
+        let model_q = feedback_model_positions(self.model.joints(), &feedback.position)?;
         let (desired, done) = self.command.sample()?;
-        let report = self.transmit(desired, q, &model_q, v, done).await?;
+        let mut report = self
+            .transmit(
+                desired,
+                feedback.position,
+                &model_q,
+                feedback.velocity,
+                done,
+            )
+            .await?;
         if done && matches!(self.command, Command::Follow { .. }) {
+            self.endpoint_sent_at = Some(Instant::now());
             self.command = Command::Hold(report.reference.clone());
         }
+        report.has_endpoint_feedback = self.endpoint_sent_at.is_some_and(|sent| {
+            feedback.oldest_position_at > sent
+                && feedback.oldest_position_at.elapsed() <= self.hardware.position_feedback_max_age
+        });
         Ok((report, model_q))
     }
 
@@ -720,6 +778,7 @@ impl Servo<'_> {
             requested_gravity_nm: gravity,
             commanded_gravity_nm: applied,
             at_trajectory_end: done,
+            has_endpoint_feedback: false,
         })
     }
 }

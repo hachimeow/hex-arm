@@ -198,7 +198,7 @@ Kp 的输入单位为 N·m/rad，Kd 为 N·m·s/rad。`raw_nm_per_nm` 是实际�
 
 接入上位机 GUI 时，可以让一个后台控制任务持有 `ArmBus` 和借用它的 `Servo`。界面向该任务发送操作命令，从 `CycleReport` 读取实测关节位置和速度，通过 `at_goal(tolerance)` 判断到位。后台按控制周期持续调用 `tick()`（示例为 4 ms），包括等待下一条界面指令和终点保持期间。
 
-1. `Servo::move_joints`、`move_to` 与 `stop` 从反馈读取实测关节位置与速度，取当前命令在该时刻的参考加速度作为规划起点。反馈速度由底层根据相邻的有效位置与设备时间戳估算。规划速度受 PDO 速度量程约束，整条轨迹的位置极值也须落在各轴编码量程内。新轨迹通过这些检查后才会替换当前命令，因此规划失败时原命令继续有效。
+1. `Servo::move_joints`、`move_to` 与 `stop` 从实测关节位置、速度和当前命令的参考加速度起步。反馈速度由底层根据相邻的有效位置与设备时间戳估算。`move_to(..., period).await` 在后台求终点逆解，期间按传入周期继续跟踪当前命令。求解完成后，驱动复核工具 TCP 变换并重新读取起点。新轨迹通过关节限位和 PDO 量程检查后才替换当前命令。规划失败或取消时，后续 `tick()` 继续执行原命令。
 2. `Servo::tick` 检查各轴仍处于 MIT 模式，按单调时钟采样当前命令，并用实测关节位置计算重力前馈。主机将参考位置、速度、Kp、Kd 和前馈力矩换算到电机单位，按各轴的 8 字节槽拼成一帧发送。速度和前馈力矩按各自量程限幅，位置或增益超出编码量程会返回错误。
 3. 应用可以自行调用 `tick`，也可以用 `run_until(period, predicate)` 周期运行。Tokio 定时器跳过错过的节拍，轨迹按实际经过的时间推进。到达轨迹结束时间后转入终点保持，后续每次 `tick` 继续更新重力补偿。
 
@@ -214,21 +214,30 @@ async fn start(bus: &mut ArmBus, model: ArmModel, axes: Vec<AxisControl>)
 
 async fn track(servo: &mut Servo<'_>, target: CartesianTarget, limits: &[AxisLimits])
     -> hex_arm::Result<()> {
-    servo.move_to(target, limits, IkOptions::default())?;
-    let report = servo.run_until_settled(Duration::from_millis(4), Duration::from_secs(10),
+    let cycle = Duration::from_millis(4);
+    servo.move_to(target, limits, IkOptions::default(), cycle).await?;
+    let report = servo.run_until_settled(cycle, Duration::from_secs(10),
                                         hex_arm::hardware::GoalTolerance::default()).await?;
     println!("计划终点 {:?}，实测 {:?}", report.reference.position, report.measured_q);
     Ok(())
 }
 ```
 
-`CycleReport` 中的 `at_trajectory_end` 表示参考轨迹已走完或当前正在保持。判断实际到位可调用 `at_goal` 或 `run_until_settled`，二者都要求参考轨迹结束，且所有轴的实测位置误差与速度在容差内。等待到期返回 `Error::MotionTimeout`。需要平滑减速时，可发出 `stop(limits)` 并继续运行伺服直至实测停稳。`commanded_velocity_rad_s` 给出编码前的限幅速度，`requested_gravity_nm` 和 `commanded_gravity_nm` 分别给出所需与限幅后的前馈力矩。反馈过期、节点会话变化或模式异常会返回错误。实测速度超过规划上限或控制调用返回错误时，应用决定是否显式调用 `ArmBus::disable_arm` 释放主臂关节。
+`CycleReport::at_trajectory_end` 表示参考轨迹已走完或当前正在保持。首次成功发送终点参考帧后，每个关节都须上报新的 TPDO1，本周期报告的 `has_endpoint_feedback` 才为真。`at_goal` 和 `run_until_settled` 还要求这些样本的位置误差与速度均在容差内。初始保持和零时长轨迹也需要各自的新样本。
+
+位置反馈的有效期为 TPDO1 配置周期的三倍，最长 200 ms，默认 4 ms 周期对应 12 ms。任一轴的位置反馈过期时，当前 `tick` 和到位等待返回该节点的错误。TPDO2 模式反馈按独立的状态超时检查。反馈持续有效但到位等待到期时，返回 `Error::MotionTimeout`。上述情况都不会自动失能主臂。应用可在反馈恢复后继续调用 `tick`，或显式调用 `ArmBus::disable_arm` 释放主臂关节。
+
+需要平滑减速时，可发出 `stop(limits)` 并继续运行伺服直至实测停稳。`commanded_velocity_rad_s` 给出编码前的限幅速度，`requested_gravity_nm` 和 `commanded_gravity_nm` 分别给出所需与限幅后的前馈力矩。
 
 ### 带夹爪执行直线和开合
 
 裸臂启动时用 `BusConfig::firefly_y6(None)`。接上夹爪电机后，用包含工具节点和编码器标定的配置初始化总线。已装夹爪的机械臂应在使能前用 `ArmModel::set_tool(Some(tool))` 装入工具质量，使第一个保持帧也能补偿夹爪。已使能的通用 `Servo` 可以在保持状态下通过 `set_tool` 更新安装模型。六个主臂关节的顺序始终相同。
 
-下面的函数接收已装 GP80 并已进入 MIT 保持的 `Servo`。真机接口 `move_linear` 要求机械臂处于保持状态，且实测位置和速度满足默认到位容差。规划完成后还会复核起点和工具变换。夹爪接口使用独立电机的 Profile Position 模式，写入并回读转矩上限、速度和加减速度后提交位置目标。转矩上限是驱动器千分比，指尖夹持力需要机构和实物标定。直线规划期间和等待夹爪应答期间，库按传入的周期继续更新主臂。
+下面的函数接收已装 GP80 并已进入 MIT 保持的 `Servo`。真机接口 `move_linear` 要求机械臂处于保持状态且已确认到位。规划完成后还会复核起点和工具变换。直线规划期间和等待夹爪应答期间，库按传入的周期继续更新主臂。
+
+GP80 和 GR80 使用独立电机的 Profile Position 模式。每次命令都读取设备当前模式和转矩上限。降低上限时，先写入并读回较低值，再设置速度、加减速度和目标位置。提高上限时，先确认位置模式并读回新目标，再写入并读回较高值。转矩上限以驱动器千分比表示，指尖夹持力需要机构和实物标定。
+
+若取消夹爪命令，已发出的写入仍可能生效，夹爪可能继续向已接受的目标运动。重试时再次调用命令接口，驱动会按设备实际状态完整下发。需要释放工具时可显式调用 `disable_gripper`。
 
 ```rust,no_run
 use std::time::Duration;
@@ -310,8 +319,9 @@ async fn start_bare(bus: &mut ArmBus, description: Description, calibration: [ba
     bare::enable_hold(bus, description, calibration).await
 }
 
-fn move_bare(servo: &mut Servo<'_>, target: CartesianTarget, jerk_rad_s3: [f64; 6]) -> Result<f64> {
-    servo.move_to(target, &bare::planning_limits(jerk_rad_s3), IkOptions::default())
+async fn move_bare(servo: &mut Servo<'_>, target: CartesianTarget, jerk_rad_s3: [f64; 6]) -> Result<f64> {
+    let cycle = std::time::Duration::from_millis(4);
+    servo.move_to(target, &bare::planning_limits(jerk_rad_s3), IkOptions::default(), cycle).await
 }
 ```
 
