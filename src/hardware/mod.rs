@@ -292,7 +292,7 @@ impl ArmBus {
                 },
             ));
         }
-        let results = self.manager.initialize_many_with_options(&configs).await;
+        let results = self.manager.initialize(configs).await;
         batch_result(results)?;
         let fences = ids
             .iter()
