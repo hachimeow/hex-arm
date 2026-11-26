@@ -81,8 +81,9 @@ pub struct CycleReport {
     pub reference: JointState,
     /// Velocity encoded in each lane, converted back to joint rad/s, before quantization.
     pub commanded_velocity_rad_s: Vec<f64>,
+    /// Gravity effort from the model, before per-joint compensation scaling.
     pub requested_gravity_nm: Vec<f64>,
-    /// Physical joint torque after the feedforward and wire limits, before quantization.
+    /// Physical joint torque after scaling and torque limits, before quantization.
     pub commanded_gravity_nm: Vec<f64>,
     /// The time profile has reached its endpoint. Tracking error can be evaluated
     /// by comparing measured_q and reference.position.
@@ -132,6 +133,7 @@ pub struct Servo<'a> {
     pub(super) hardware: &'a mut ArmBus,
     model: ArmModel,
     axes: Vec<AxisControl>,
+    gravity_scale: Vec<f64>,
     raw_torque_bounds: Vec<(f64, f64)>,
     command: Command,
     bare_flange_only: bool,
@@ -146,7 +148,18 @@ impl ArmBus {
         model: ArmModel,
         axes: Vec<AxisControl>,
     ) -> Result<Servo<'_>> {
-        self.begin_hold(model, axes, None, false).await
+        self.begin_hold(model, axes, None, None, false).await
+    }
+
+    /// Apply a per-joint multiplier to gravity feedforward from the first preload frame.
+    pub async fn enable_hold_with_gravity_scale(
+        &mut self,
+        model: ArmModel,
+        axes: Vec<AxisControl>,
+        gravity_scale: &[f64],
+    ) -> Result<Servo<'_>> {
+        self.begin_hold(model, axes, Some(gravity_scale), None, false)
+            .await
     }
 
     /// Cap the magnitude of gravity feedforward independently at each joint, in physical N·m.
@@ -157,7 +170,7 @@ impl ArmBus {
         axes: Vec<AxisControl>,
         gravity_limit_nm: &[f64],
     ) -> Result<Servo<'_>> {
-        self.begin_hold(model, axes, Some(gravity_limit_nm), false)
+        self.begin_hold(model, axes, None, Some(gravity_limit_nm), false)
             .await
     }
 
@@ -165,6 +178,7 @@ impl ArmBus {
         &mut self,
         mut model: ArmModel,
         axes: Vec<AxisControl>,
+        gravity_scale: Option<&[f64]>,
         gravity_limit_nm: Option<&[f64]>,
         bare_flange_only: bool,
     ) -> Result<Servo<'_>> {
@@ -228,14 +242,18 @@ impl ArmBus {
                 )
             })
             .collect();
-        let servo = Servo {
+        let mut servo = Servo {
             hardware: self,
             model,
+            gravity_scale: vec![1.; axes.len()],
             axes,
             raw_torque_bounds,
             bare_flange_only,
             command,
         };
+        if let Some(scale) = gravity_scale {
+            servo.set_gravity_scale(scale)?;
+        }
         servo
             .transmit(hold, q, &model_q, vec![None; servo.axes.len()], true)
             .await?;
@@ -323,6 +341,18 @@ pub fn feedback_model_positions(joints: &[JointSpec], measured_q: &[f64]) -> Res
 impl Servo<'_> {
     pub fn model(&self) -> &ArmModel {
         &self.model
+    }
+
+    /// Replace all gravity feedforward multipliers for the next frame. A scale of
+    /// one uses the model effort. Zero removes the gravity term on that joint.
+    pub fn set_gravity_scale(&mut self, scale: &[f64]) -> Result<()> {
+        if scale.len() != self.axes.len() || scale.iter().any(|v| !v.is_finite() || *v < 0.) {
+            return Err(invalid(
+                "expected a finite nonnegative gravity scale for each axis",
+            ));
+        }
+        self.gravity_scale.copy_from_slice(scale);
+        Ok(())
     }
 
     /// Update the model after a physical tool change while holding. The new tool
@@ -639,7 +669,7 @@ impl Servo<'_> {
                 return Err(node_error(axis.node_id, "non-finite gravity effort"));
             }
             let (min, max) = self.raw_torque_bounds[i];
-            let raw = torque.clamp(min, max);
+            let raw = (torque * self.gravity_scale[i]).clamp(min, max);
             let in_range = |v: f64, min: f32, max: f32, label: &str| -> Result<f32> {
                 let wire = v as f32;
                 if wire.is_finite() && wire >= min && wire <= max {

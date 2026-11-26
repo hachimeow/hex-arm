@@ -295,6 +295,81 @@ fn axes() -> Vec<AxisControl> {
 }
 
 #[tokio::test]
+async fn gravity_scales_reach_preload_and_live_frames_independently_of_pd_gains() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let config = config();
+    let map = config.mapping;
+    let mut hw = ArmBus::new(bus.clone(), config).unwrap();
+    hw.initialize().await.unwrap();
+    let model = common::arm();
+    let gravity = model.gravity_effort(&[0.; 2]).unwrap();
+    let frame = |raw: [f64; 2]| {
+        axes()
+            .iter()
+            .zip(raw)
+            .flat_map(|(axis, torque)| {
+                let gain_factor = axis.raw_nm_per_nm * std::f64::consts::TAU;
+                CompressedMitTarget {
+                    position: 0.,
+                    velocity: 0.,
+                    torque: torque as f32,
+                    kp: (axis.kp_nm_per_rad * gain_factor) as f32,
+                    kd: (axis.kd_nm_s_per_rad * gain_factor) as f32,
+                }
+                .to_le_bytes(&map)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut servo = hw
+        .enable_hold_with_gravity_scale(model.clone(), axes(), &[0.25, 0.])
+        .await
+        .unwrap();
+    let initial = servo.tick().await.unwrap();
+    assert_eq!(initial.requested_gravity_nm, gravity);
+    assert_eq!(initial.commanded_gravity_nm, [gravity[0] * 0.25, 0.]);
+
+    servo.set_gravity_scale(&[0., 1.5]).unwrap();
+    for invalid in [
+        &[1.][..],
+        &[1., -0.1],
+        &[1., f64::NAN],
+        &[f64::INFINITY, 1.],
+    ] {
+        assert!(servo.set_gravity_scale(invalid).is_err());
+    }
+    let updated = servo.tick().await.unwrap();
+    assert_eq!(updated.commanded_gravity_nm, [0., gravity[1] * 1.5]);
+    {
+        let plant = bus.plant.lock().unwrap();
+        let frames: Vec<_> = plant
+            .tx
+            .iter()
+            .filter(|f| matches!(f.id().raw(), 0x18a | 0x28a))
+            .collect();
+        assert_eq!(
+            frames.iter().map(|f| f.id().raw()).collect::<Vec<_>>(),
+            [0x18a, 0x28a, 0x18a, 0x18a]
+        );
+        // The shoulder has negative direction and a raw torque factor of two.
+        let preload = frame([-2. * gravity[0] * 0.25, 0.]);
+        assert_eq!(frames[0].data(), preload);
+        assert_eq!(frames[2].data(), preload);
+        assert_eq!(frames[3].data(), frame([0., gravity[1] * 1.5]));
+    }
+
+    servo.set_gravity_scale(&[3., 1.]).unwrap();
+    assert_eq!(servo.tick().await.unwrap().commanded_gravity_nm[0], -16.);
+    drop(servo);
+    let mut hold = hw.enable_hold(model, axes()).await.unwrap();
+    assert_eq!(
+        hold.tick().await.unwrap().commanded_gravity_nm,
+        [-16., gravity[1]]
+    );
+    source.abort();
+}
+
+#[tokio::test]
 async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
     let bus = Bus::new();
     let source = tokio::spawn(bus.clone().feedback());

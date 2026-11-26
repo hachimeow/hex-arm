@@ -75,6 +75,6 @@ pub async fn enable_hold(
             kd_nm_s_per_rad: KD_NM_S_PER_RAD,
         });
     }
-    bus.begin_hold(model, axes, Some(&GRAVITY_LIMIT_NM), true)
+    bus.begin_hold(model, axes, None, Some(&GRAVITY_LIMIT_NM), true)
         .await
 }
