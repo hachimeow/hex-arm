@@ -4,9 +4,12 @@ use async_trait::async_trait;
 use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
 use hex_arm::{
     AxisLimits, CartesianTarget, IkOptions, Point3,
-    hardware::{ArmBus, AxisControl, BusConfig, Direction},
+    hardware::{ArmBus, AxisControl, BusConfig, Direction, PdoProfile},
 };
-use hex_motor::meow_motor::{CompressedMitTarget, PRODUCT_CODE_4342, VENDOR_ID};
+use hex_motor::meow_motor::{
+    CompressedMitTarget, PRODUCT_CODE_4342, VENDOR_ID, build_compressed_mit_setup_sdo_writes,
+    compressed_mit_rpdo1_recipe, mode_rpdo2_recipe,
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -31,6 +34,27 @@ struct Plant {
     suppress_position_for: Option<u8>,
 }
 impl Plant {
+    fn assert_shared_pdo_slot(&self, id: u8, slot: u8, total: u8, host: u8) {
+        for recipe in [
+            compressed_mit_rpdo1_recipe(slot, total, host).unwrap(),
+            mode_rpdo2_recipe(slot, total, host).unwrap(),
+        ] {
+            let pdo = u16::from(recipe.rpdo_index);
+            let mapping = 0x1600 + pdo;
+            assert_eq!(
+                self.od[&(id, 0x1400 + pdo, 1)],
+                u32::from(recipe.cob_id).to_le_bytes()
+            );
+            assert_eq!(self.od[&(id, mapping, 0)], [recipe.entries.len() as u8]);
+            for (i, entry) in recipe.entries.iter().enumerate() {
+                assert_eq!(
+                    self.od[&(id, mapping, i as u8 + 1)],
+                    entry.packed().to_le_bytes()
+                );
+            }
+        }
+    }
+
     fn assert_only_heartbeats_since(&self, start: usize) {
         for frame in &self.tx[start..] {
             assert_eq!(frame.id().raw(), 0x70a);
@@ -251,11 +275,14 @@ fn config() -> BusConfig {
 }
 
 #[tokio::test]
-async fn commissioning_applies_arm_torque_limits_by_node_id() {
+async fn commissioning_maps_slots_in_arm_order_and_applies_torque_limits_by_node_id() {
     let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6, 15]);
     let source = tokio::spawn(bus.clone().feedback());
     let mut cfg = BusConfig::firefly_y6(Some(15));
     cfg.arm_nodes.reverse();
+    cfg.profile = PdoProfile::from_event_timer_ms(8).unwrap();
+    cfg.mapping.kp_max = 850.;
+    let mit_setup = build_compressed_mit_setup_sdo_writes(&cfg.mapping).unwrap();
     let limits = [(6, 1000), (2, 180), (1, 0)];
     for &id in bus.nodes {
         bus.plant
@@ -267,7 +294,23 @@ async fn commissioning_applies_arm_torque_limits_by_node_id() {
     let mut hw = ArmBus::new_with_arm_torque_limits(bus.clone(), cfg, &limits).unwrap();
     hw.initialize().await.unwrap();
     let p = bus.plant.lock().unwrap();
+    let first_arm_start =
+        p.tx.iter()
+            .position(|f| f.id().raw() == 0 && f.data()[0] == 1 && (1..=6).contains(&f.data()[1]))
+            .unwrap();
+    for (slot, id) in (1..=6).rev().enumerate() {
+        p.assert_shared_pdo_slot(id, slot as u8, 6, 10);
+        // The batch finishes every arm node's configuration before starting the first arm node.
+        assert!(p.tx[..first_arm_start].iter().any(
+            |f| f.id().raw() == 0x600 + u32::from(id) && f.data()[..4] == [0x23, 0x16, 0x10, 1]
+        ));
+    }
+    p.assert_shared_pdo_slot(15, 0, 1, 0x11);
     for &id in bus.nodes {
+        assert_eq!(p.od[&(id, 0x1800, 5)], 8u16.to_le_bytes());
+        for write in &mit_setup {
+            assert_eq!(p.od[&(id, write.index, write.subindex)], write.data);
+        }
         let configured = limits.iter().find(|(node, _)| *node == id);
         let expected = configured.map_or(425, |(_, limit)| *limit);
         assert_eq!(p.od[&(id, 0x4572, 0)], expected.to_le_bytes());
@@ -380,6 +423,7 @@ async fn bare_arm_retries_only_the_failed_node_and_leaves_attached_auxiliary_alo
     for id in [1, 2] {
         assert_eq!(p.od[&(id, 0x1016, 1)], [250, 0, 10, 0]);
     }
+    p.assert_shared_pdo_slot(2, 1, 2, 10);
     assert!(
         p.tx.iter()
             .all(|f| f.id().raw() != 0x60f && !(f.id().raw() == 0 && f.data()[1] == 15))

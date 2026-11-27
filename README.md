@@ -139,9 +139,9 @@ fn main() -> hex_arm::Result<()> {
 
 `ArmBus` 通过 CANopen 的 SDO 读写电机对象字典，通过 NMT 切换节点的通信状态。周期数据走 PDO，从电机的角度看，TPDO 发送反馈，RPDO 接收主机指令。`BusConfig::arm_nodes` 的顺序决定每轴在共享帧中的位置。通用配置接受 1～8 个关节节点，`ArmBus::new` 会校验 ID 冲突和总线帧容量。Firefly 六轴的默认配置使用 CAN FD，并启用数据段速率切换（BRS）。
 
-`ArmBus::initialize` 先并发等待所有指定节点的心跳，核对身份，并通过 SDO 读取模式和故障码。整批节点均为 Disabled 且无故障时，才将待配置节点的 `(node_id, MeowMotorInitializeOptions)` 列表传给 `MeowMotorManager::initialize`。底层最多同时初始化 8 个节点。每个待配置节点先进入 NMT Pre-operational，配置 TPDO，再写入压缩 MIT 量程、零初值并配置 RPDO。驱动核对映射，进入 NMT Operational 后等待两类 TPDO 的新反馈。此时通信已就绪，电机仍处于 Disabled。
+`ArmBus::initialize` 先并发等待所有指定节点的心跳，核对身份，并通过 SDO 读取模式和故障码。所有节点均为 Disabled 且无故障后，主臂首次初始化按 `arm_nodes` 顺序调用 `initialize_many_with_shared_pdo`，工具使用自己的 `pdo_host_id` 单独成组。每组先在 NMT Pre-operational 下并发配置 TPDO 周期、压缩 MIT 量程、RPDO 映射和心跳策略。整组配置结束后，驱动让配置成功的节点进入 NMT Operational，并逐台确认新收到的 TPDO1、TPDO2 和 Disabled 状态。
 
-批次部分失败时，`Error::Batch` 列出失败节点及原因。同一 `ArmBus` 可以重新预检，已就绪的节点会复用原配置。`inventory()` 查看识别结果，`node_status(id)` 查看单个设备的状态。初始化成功时记录每个节点的会话和 NMT 版本，后续伺服读取还会核对这些标识、在线状态及两类 TPDO 的新鲜度。
+批次部分失败时，`Error::Batch` 列出失败节点及原因。同一 `ArmBus` 重试时会重新预检所有节点。若部分关节已就绪，其余关节通过 `initialize_with_options` 按原槽位和整臂节点数恢复共享 PDO 映射。`inventory()` 查看识别结果，`node_status(id)` 查看单个设备的状态。初始化成功时记录每个节点的会话和 NMT 版本，后续伺服读取还会核对这些标识、在线状态及两类 TPDO 的新鲜度。
 
 机械臂的 CANopen 节点 ID 按下表分配，表中数值为十进制。
 

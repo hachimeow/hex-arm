@@ -13,7 +13,7 @@ use hex_motor::{
     canopen::sdo,
     meow_motor::{
         MeowMotorCanSettingsStatus, MeowMotorInfo, MeowMotorInitializeOptions, MeowMotorLifecycle,
-        MeowMotorManager, MeowMotorManagerOptions, SharedHostPdoConfig,
+        MeowMotorManager, MeowMotorManagerOptions, MeowMotorSharedPdoNode, SharedHostPdoConfig,
         build_compressed_mit_setup_sdo_writes, build_max_torque_sdo_write, host_tpdo_cob_id,
         pdo_frame_kind,
     },
@@ -257,42 +257,25 @@ impl ArmBus {
         let ids: Vec<_> = self.nodes().collect();
         let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
         batch_result(ids.iter().copied().zip(checks))?;
-        let mut configs = Vec::new();
-        for (i, &id) in ids.iter().enumerate() {
-            if self.manager.status(id)?.lifecycle.is_ready() {
-                continue;
+
+        let arm = self.initialize_pdo_group(&self.config.arm_nodes, self.config.host_id);
+        let tool = async {
+            match &self.config.tool {
+                Some(tool) => {
+                    self.initialize_pdo_group(std::slice::from_ref(&tool.node_id), tool.pdo_host_id)
+                        .await
+                }
+                None => Vec::new(),
             }
-            let (host_node_id, motor_slot, total_motors) = if i < self.config.arm_nodes.len() {
-                (
-                    self.config.host_id,
-                    i as u8,
-                    self.config.arm_nodes.len() as u8,
-                )
-            } else {
-                (
-                    self.config
-                        .tool
-                        .expect("auxiliary node is configured")
-                        .pdo_host_id,
-                    0,
-                    1,
-                )
-            };
-            configs.push((
-                id,
-                MeowMotorInitializeOptions {
-                    pdo_profile: self.config.profile,
-                    configure_consumer_heartbeat: self.config.manage_heartbeat,
-                    shared_host_pdo: Some(SharedHostPdoConfig {
-                        host_node_id,
-                        motor_slot,
-                        total_motors,
-                        compressed_mit_mapping: self.config.mapping,
-                    }),
-                },
-            ));
-        }
-        let results = self.manager.initialize(configs).await;
+        };
+        // Keep at most eight drives configuring concurrently on the bus.
+        let (mut results, tool_results) = if ids.len() > 8 {
+            (arm.await, tool.await)
+        } else {
+            tokio::join!(arm, tool)
+        };
+        results.extend(tool_results);
+        results.sort_unstable_by_key(|(id, _)| *id);
         batch_result(results)?;
         let fences = ids
             .iter()
@@ -316,6 +299,54 @@ impl ArmBus {
         }
         self.fences = fences;
         Ok(())
+    }
+
+    async fn initialize_pdo_group(
+        &self,
+        nodes: &[u8],
+        host_node_id: u8,
+    ) -> Vec<(u8, hex_motor::Result<()>)> {
+        let pending: Vec<_> = nodes
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, id)| {
+                !self
+                    .manager
+                    .status(id)
+                    .is_ok_and(|s| s.lifecycle.is_ready())
+            })
+            .collect();
+        if pending.len() == nodes.len() {
+            let group: Vec<_> = nodes
+                .iter()
+                .map(|&node_id| MeowMotorSharedPdoNode {
+                    node_id,
+                    compressed_mit_mapping: self.config.mapping,
+                    configure_consumer_heartbeat: self.config.manage_heartbeat,
+                })
+                .collect();
+            return self
+                .manager
+                .initialize_many_with_shared_pdo(&group, self.config.profile, host_node_id)
+                .await;
+        }
+
+        // Passing only missing nodes to the batch API would renumber their PDO slots.
+        join_all(pending.into_iter().map(|(slot, id)| async move {
+            let options = MeowMotorInitializeOptions {
+                pdo_profile: self.config.profile,
+                configure_consumer_heartbeat: self.config.manage_heartbeat,
+                shared_host_pdo: Some(SharedHostPdoConfig {
+                    host_node_id,
+                    motor_slot: slot as u8,
+                    total_motors: nodes.len() as u8,
+                    compressed_mit_mapping: self.config.mapping,
+                }),
+            };
+            (id, self.manager.initialize_with_options(id, options).await)
+        }))
+        .await
     }
 
     fn disabled_session(&self, id: u8) -> Result<(u64, u64)> {
