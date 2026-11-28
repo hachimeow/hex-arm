@@ -2,7 +2,9 @@ use super::{MeowMotorLogic, Servo, ToolEncoder, node_error};
 use crate::{JointSpec, Result, ToolModel, invalid, model::GripperKind};
 use hex_motor::{
     canopen::sdo,
-    meow_motor::{MeowMotorMode, MeowMotorTarget, MeowProfileLimits, SignedQ8_24},
+    meow_motor::{
+        MeowMotorMode, MeowMotorTarget, MeowProfileLimits, SignedQ8_24, build_max_torque_sdo_write,
+    },
 };
 use std::time::Duration;
 
@@ -252,14 +254,12 @@ impl Servo<'_> {
         let (id, encoder, joint) = self.gripper_drive(kind)?;
         let q = target(joint);
         joint.check_position(q)?;
-        if !speed.is_finite()
-            || speed <= 0.
-            || !acceleration.is_finite()
-            || acceleration <= 0.
-            || max_torque_permille > 1000
-        {
-            return Err(invalid("invalid gripper profile or motor torque limit"));
+        if !speed.is_finite() || speed <= 0. || !acceleration.is_finite() || acceleration <= 0. {
+            return Err(invalid(
+                "gripper speed and acceleration must be finite and positive",
+            ));
         }
+        build_max_torque_sdo_write(max_torque_permille).map_err(|e| invalid(e.to_string()))?;
         let scale = encoder.units_per_rev.abs();
         let profile = MeowProfileLimits {
             velocity_rev_per_s: (speed.min(joint.velocity) / scale) as f32,

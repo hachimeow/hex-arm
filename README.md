@@ -12,7 +12,7 @@
 直线    TCP 直线与最短转动 → 连续种子逆解 → Ruckig 分段定时 → 路径与限位校验
 夹爪    张开、闭合、GP80 全宽或 GR80 单爪角 → 夹爪电机位置模式 → 位置、速度与力矩反馈
 反馈    电机反馈（TPDO）→ hex-motor → 输出轴转数 → 实测关节位置 → 重力前馈
-下发    轨迹参考位置和速度 + Kp/Kd + 重力前馈 → 共享命令帧（压缩 MIT，RPDO）→ 各关节电机
+下发    轨迹参考位置和速度 + Kp/Kd + 重力前馈 + 起动时的静摩擦前馈 → 共享命令帧（压缩 MIT，RPDO）→ 各关节电机
 ```
 
 例如，把夹爪的目标设在当前 TCP 沿基座 X 正向 25 mm 处，`ArmModel::plan_to` 对安装后的 TCP 求出目标关节位置，再规划各轴如何同时到达。运行时，`Servo::tick` 按经过的时间采样这条轨迹，用当前编码器读数计算支撑机械臂所需的力矩。即使实际位置还在追赶参考位置，重力补偿仍对应实际姿态。
@@ -188,6 +188,32 @@ CAN 伺服要求主臂采用转动关节，每个关节与一个电机输出轴�
 
 Kp 的输入单位为 N·m/rad，Kd 为 N·m·s/rad。`raw_nm_per_nm` 是实际力矩到驱动器原始力矩单位的比例，可通过 `ArmBus::factory_calibration` 读取设备提供的标定数据。通用 `ArmBus::enable_hold` 使用调用方传入的增益和标定。`enable_hold_limited` 还接受每轴实测工况适用的重力前馈上限（N·m），同时作用于首帧和后续保持与运动。带夹爪或工件时可用这个入口配置各轴限幅。
 
+初始化时，驱动按节点读取并缓存所有主臂电机的出厂标定。SDO 通信失败时，初始化返回失败节点和原因，可在通信恢复后重试。采用出厂力矩系数时，在应用的 `Cargo.toml` 中加入 `hex-motor = "0.3.3"` 以匹配标定结果。下例从当前会话的缓存获取系数，若标定不可用则返回原因。应用也可在使能前为指定轴传入手动系数。重新初始化会重读标定，也可在释放 `Servo` 后调用 `refresh_factory_calibration(node_id)` 更新指定轴的缓存。
+
+```rust,no_run
+use hex_arm::{ArmModel, Error, Result, hardware::{ArmBus, AxisControl, Servo}};
+use hex_motor::meow_motor::MeowFactoryCalibration;
+
+async fn start_with_factory_calibration(
+    bus: &mut ArmBus,
+    model: ArmModel,
+    mut axes: Vec<AxisControl>,
+) -> Result<Servo<'_>> {
+    for axis in &mut axes {
+        axis.raw_nm_per_nm = match bus.cached_factory_calibration(axis.node_id)? {
+            MeowFactoryCalibration::Valid(calibration) => calibration.torque.factor,
+            MeowFactoryCalibration::Missing { reason, .. } => {
+                return Err(Error::Node {
+                    node: axis.node_id,
+                    reason: format!("出厂标定不可用（{reason}）"),
+                });
+            }
+        };
+    }
+    bus.enable_hold(model, axes).await
+}
+```
+
 `ArmBus::enable_hold` 先用**实测姿态**预装保持目标、零目标速度和重力前馈，再通过模式帧向关节电机请求 MIT 模式。各轴都以新的 TPDO2 确认后，返回借用该总线的 `Servo`。若只有部分关节确认，可以通过 `node_status` 查看，并从 Disabled 与已进入 MIT 的混合状态重试。
 
 主臂关节的编码器读数越过 URDF 上限或下限不超过 `0.003 rad`（约 0.172°）时，伺服取最近的限位作为初始保持目标，并用它计算重力补偿和运动起点。例如，下限为 `-1.57 rad` 时，实测 `-1.5729 rad` 可直接启动，并从 `-1.57 rad` 向内运动。`CycleReport::measured_q` 和到位判断使用实际读数。反馈越界超过容差或读数非有限时，伺服在发送本次控制目标前返回错误。运动目标和轨迹极值仍按 URDF 限位检查。
@@ -227,7 +253,35 @@ async fn track(servo: &mut Servo<'_>, target: CartesianTarget, limits: &[AxisLim
 
 位置反馈的有效期为 TPDO1 配置周期的三倍，最长 200 ms，默认 4 ms 周期对应 12 ms。任一轴的位置反馈过期时，当前 `tick` 和到位等待返回该节点的错误。TPDO2 模式反馈按独立的状态超时检查。反馈持续有效但到位等待到期时，返回 `Error::MotionTimeout`。上述情况都不会自动失能主臂。应用可在反馈恢复后继续调用 `tick`，或显式调用 `ArmBus::disable_arm` 释放主臂关节。
 
-需要平滑减速时，可发出 `stop(limits)` 并继续运行伺服直至实测停稳。`commanded_velocity_rad_s` 给出编码前的限幅速度，`requested_gravity_nm` 和 `commanded_gravity_nm` 分别给出所需与限幅后的前馈力矩。
+需要平滑减速时，可发出 `stop(limits)` 并继续运行伺服直至实测停稳。`commanded_velocity_rad_s` 给出编码前的限幅速度，`requested_gravity_nm` 和 `commanded_gravity_nm` 分别给出模型重力矩与实际下发的重力分量。
+
+### 静摩擦补偿与手拖
+
+主臂关节只要有完整的出厂摩擦标定，就会自动在轨迹起步和换向时使用正、反向静摩擦值。参考速度越过死区、参考位置沿同向领先于实测位置，且关节仍在低速区时，伺服沿计划方向渐增加力。实测速度升高后助力衰减，达到退出速度或单次助力超时时结束。持续卡住的同向轨迹只尝试一次。使能预装、普通保持、轨迹终点和 `stop()` 制动时摩擦项为零。没有摩擦标定的轴仍可使用原有重力前馈与 PD 控制。
+
+两个出厂幅值 `static_pos_raw_nm`、`static_neg_raw_nm` 都是正数，单位为电机命令域 N·m。驱动先按安装方向选择正向幅值或取负的反向幅值，再直接加到已换算的重力项。重力优先，合成前馈仍受原每轴上限与 PDO 量程约束。可用 `servo.commanded_friction_nm()` 和 `servo.commanded_feedforward_nm()` 查看最近一次成功发送的摩擦分量与合成值，两者均以关节侧物理 N·m 表示，取量化前的数值。
+
+`enable_hand_guiding_with_gravity_scale` 以零位置刚度、零目标速度、调用方指定的 Kd 和实测姿态重力前馈进入手拖。GUI 的“零重力拖动”默认采用编码器微动作为意图来源。需要操作者先推动关节，伺服才会依据连续两次同向位移和速度确认方向。停止、反向或反馈中断会撤销当前助力意图。可以从夹爪接口继续操作工具，主臂要执行轨迹时重新进入位置控制。
+
+若有独立的外力测量，上层可在手拖中选择 `HandGuidingSource::ExternalTorque`，按关节顺序传入操作者施加的有符号力矩（N·m）和采集时的单调时钟时间。持续更新越过死区的外力可触发一次零速起动助力；松手时传零，旧样本自动过期。以下是外部传感器每出一组新样本时的调用方式。
+
+```rust,no_run
+use std::time::Instant;
+use hex_arm::{Result, hardware::{HandGuidingSource, Servo}};
+
+async fn hand_guiding_sample(
+    servo: &mut Servo<'_>, sampled_at: Instant, joint_torques_nm: &[f64],
+) -> Result<()> {
+    servo.set_hand_guiding_source(HandGuidingSource::ExternalTorque)?;
+    servo.set_external_joint_torques(sampled_at, joint_torques_nm)?;
+    servo.tick().await?;
+    Ok(())
+}
+```
+
+应用应持续按控制周期调用 `tick()`，包括等待传感器下一次采样期间。默认助力峰值为出厂幅值的 25%，渐增时间 30 ms，单次最多 200 ms。方向速度死区为 0.01 rad/s，退出速度为 0.05 rad/s，位置死区为 0.003 rad。外力矩死区为 0.1 N·m，样本有效期为 50 ms。可通过 `set_friction_options(node_id, FrictionOptions { .. })` 逐轴调节，`scale = 0.0` 可用于同一轴开关补偿的对比。上述默认值需结合本机负载和实测起步表现验收。
+
+200 ms 时限由持续运行的伺服周期执行。位置反馈过期时，`tick()` 清除主机侧助力意图并返回错误，本次不发送 RPDO。此时电机上最后一帧的实际保持时间取决于设备的命令超时配置。
 
 ### 带夹爪执行直线和开合
 

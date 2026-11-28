@@ -1,6 +1,8 @@
 //! Meow Motor transport. Commissioning configures PDOs and heartbeat monitoring.
 //! Motor mode changes are requested explicitly through the arm and gripper control interfaces.
 pub mod firefly_y6_bare;
+mod friction;
+pub use friction::{FrictionOptions, HandGuidingSource};
 mod gripper;
 pub use gripper::{Gr80Limits, Gr80State, Gr80Target, GripperLimits, GripperState, GripperTarget};
 mod servo;
@@ -12,10 +14,10 @@ pub use hex_motor::meow_motor::{CompressedMitMapping, MeowMotorLiveState, MeowMo
 use hex_motor::{
     canopen::sdo,
     meow_motor::{
-        MeowMotorCanSettingsStatus, MeowMotorInfo, MeowMotorInitializeOptions, MeowMotorLifecycle,
-        MeowMotorManager, MeowMotorManagerOptions, MeowMotorSharedPdoNode, SharedHostPdoConfig,
-        build_compressed_mit_setup_sdo_writes, build_max_torque_sdo_write, host_tpdo_cob_id,
-        pdo_frame_kind,
+        MeowFactoryCalibration, MeowFrictionCalibration, MeowMotorCanSettingsStatus, MeowMotorInfo,
+        MeowMotorInitializeOptions, MeowMotorLifecycle, MeowMotorManager, MeowMotorManagerOptions,
+        MeowMotorSharedPdoNode, SharedHostPdoConfig, build_compressed_mit_setup_sdo_writes,
+        build_max_torque_sdo_write, host_tpdo_cob_id, pdo_frame_kind,
     },
 };
 pub use servo::{
@@ -26,6 +28,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+const MAX_SHARED_AXES: usize = 8;
 
 /// A separate pair of COB-IDs lets an auxiliary drive keep its own command channels.
 #[derive(Debug, Clone, Copy)]
@@ -84,8 +88,10 @@ impl BusConfig {
 
     fn validate(&self) -> Result<()> {
         let n = self.arm_nodes.len();
-        if !(1..=8).contains(&n) {
-            return Err(invalid("shared arm PDO requires 1..=8 axes"));
+        if !(1..=MAX_SHARED_AXES).contains(&n) {
+            return Err(invalid(format!(
+                "shared arm PDO requires 1..={MAX_SHARED_AXES} axes"
+            )));
         }
         let mut ids = HashSet::new();
         for id in self.arm_nodes.iter().copied().chain([self.host_id]).chain(
@@ -120,6 +126,8 @@ pub struct ArmBus {
     arm_max_torque_permille: BTreeMap<u8, u16>,
     /// Session epoch and NMT revision captured after successful initialization.
     fences: Vec<(u64, u64)>,
+    /// Factory calibration results in arm lane order, committed together with the fences.
+    arm_calibrations: Vec<MeowFactoryCalibration>,
     options: MeowMotorManagerOptions,
 }
 
@@ -174,6 +182,7 @@ impl ArmBus {
             position_feedback_max_age,
             arm_max_torque_permille,
             fences: Vec::new(),
+            arm_calibrations: Vec::new(),
             options,
         })
     }
@@ -185,12 +194,54 @@ impl ArmBus {
         Ok(self.manager.status(node)?)
     }
 
-    /// Read the drive's factory calibration, including its physical-to-raw torque factor.
-    pub async fn factory_calibration(
-        &self,
-        id: u8,
-    ) -> Result<hex_motor::meow_motor::MeowFactoryCalibration> {
+    /// Read the drive's current factory calibration over SDO without updating the arm cache.
+    pub async fn factory_calibration(&self, id: u8) -> Result<MeowFactoryCalibration> {
         Ok(self.manager.read_factory_calibration(id).await?)
+    }
+
+    /// The configured arm node's calibration from the last successful initialization.
+    /// A missing or invalid factory block retains the motor driver's diagnostic reason.
+    pub fn cached_factory_calibration(&self, id: u8) -> Result<&MeowFactoryCalibration> {
+        let index = self.calibration_index(id)?;
+        Ok(&self.arm_calibrations[index])
+    }
+
+    /// Re-read an initialized arm node's complete calibration for subsequent servo use.
+    pub async fn refresh_factory_calibration(&mut self, id: u8) -> Result<&MeowFactoryCalibration> {
+        let index = self.calibration_index(id)?;
+        let calibration = self.manager.read_factory_calibration(id).await?;
+        self.calibration_index(id)?;
+        self.arm_calibrations[index] = calibration;
+        Ok(&self.arm_calibrations[index])
+    }
+
+    fn calibration_index(&self, id: u8) -> Result<usize> {
+        let index = self
+            .config
+            .arm_nodes
+            .iter()
+            .position(|&node| node == id)
+            .ok_or_else(|| node_error(id, "expected a configured arm motor"))?;
+        let fence = self
+            .fences
+            .get(index)
+            .ok_or_else(|| node_error(id, "arm calibration requires successful initialization"))?;
+        let state = self.manager.status(id)?;
+        if *fence != (state.session_epoch, state.nmt_revision)
+            || !state.lifecycle.is_ready()
+            || !state.connection.online
+        {
+            return Err(node_error(
+                id,
+                "initialized calibration session has changed",
+            ));
+        }
+        Ok(index)
+    }
+
+    // The servo validates each node's session when it obtains the cycle's feedback.
+    pub(super) fn static_friction_for_axis(&self, index: usize) -> Option<MeowFrictionCalibration> {
+        self.arm_calibrations.get(index)?.valid()?.friction
     }
 
     fn tool_feedback(&self, tool: &crate::ToolModel) -> Result<Option<Vec<f64>>> {
@@ -254,6 +305,7 @@ impl ArmBus {
     pub async fn initialize(&mut self) -> Result<()> {
         // A failed or cancelled attempt must not authorize a hold using old confirmations.
         self.fences.clear();
+        self.arm_calibrations.clear();
         let ids: Vec<_> = self.nodes().collect();
         let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
         batch_result(ids.iter().copied().zip(checks))?;
@@ -288,15 +340,30 @@ impl ArmBus {
                 .map(|(&id, &limit)| self.manager.set_max_torque(id, limit));
             let results = join_all(writes).await;
             batch_result(self.arm_max_torque_permille.keys().copied().zip(results))?;
-            for (&id, &fence) in ids.iter().zip(&fences) {
-                if self.disabled_session(id)? != fence {
-                    return Err(node_error(
-                        id,
-                        "drive session changed while setting arm torque limits",
-                    ));
-                }
+        }
+        let arm_ids = &self.config.arm_nodes;
+        let reads = join_all(
+            arm_ids
+                .iter()
+                .map(|&id| self.manager.read_factory_calibration(id)),
+        )
+        .await;
+        let calibrations = batch_result(
+            arm_ids.iter().copied().zip(
+                reads
+                    .into_iter()
+                    .map(|r| r.map_err(|e| format!("read factory calibration 0x4001: {e}"))),
+            ),
+        )?;
+        for (&id, &fence) in ids.iter().zip(&fences) {
+            if self.disabled_session(id)? != fence {
+                return Err(node_error(
+                    id,
+                    "drive session changed during initialization",
+                ));
             }
         }
+        self.arm_calibrations = calibrations;
         self.fences = fences;
         Ok(())
     }
@@ -459,19 +526,23 @@ impl ArmBus {
     pub async fn disable_arm(&mut self) -> Result<()> {
         let nodes = &self.config.arm_nodes;
         let results = join_all(nodes.iter().map(|&id| self.manager.disable(id))).await;
-        batch_result(nodes.iter().copied().zip(results))
+        batch_result(nodes.iter().copied().zip(results)).map(drop)
     }
 }
 
-fn batch_result<E: std::fmt::Display>(
-    results: impl IntoIterator<Item = (u8, std::result::Result<(), E>)>,
-) -> Result<()> {
-    let errors: Vec<_> = results
-        .into_iter()
-        .filter_map(|(id, r)| r.err().map(|e| (id, e.to_string())))
-        .collect();
+fn batch_result<T, E: std::fmt::Display>(
+    results: impl IntoIterator<Item = (u8, std::result::Result<T, E>)>,
+) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    let mut errors = Vec::new();
+    for (id, result) in results {
+        match result {
+            Ok(value) => values.push(value),
+            Err(e) => errors.push((id, e.to_string())),
+        }
+    }
     if errors.is_empty() {
-        Ok(())
+        Ok(values)
     } else {
         Err(Error::Batch(errors))
     }

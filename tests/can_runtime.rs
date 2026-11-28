@@ -9,8 +9,9 @@ use hex_arm::{
     hardware::{ArmBus, AxisControl, BusConfig, Direction, PdoProfile},
 };
 use hex_motor::meow_motor::{
-    CompressedMitTarget, PRODUCT_CODE_4342, VENDOR_ID, build_compressed_mit_setup_sdo_writes,
-    compressed_mit_rpdo1_recipe, mode_rpdo2_recipe,
+    CompressedMitTarget, FactoryDataError, MeowFactoryCalibration, PRODUCT_CODE_4342, VENDOR_ID,
+    build_compressed_mit_setup_sdo_writes, compressed_mit_rpdo1_recipe, factory_crc16,
+    mode_rpdo2_recipe,
 };
 use std::{
     collections::HashMap,
@@ -25,6 +26,7 @@ struct Plant {
     mode: Vec<u8>,
     rev: Vec<f64>,
     velocity: Vec<f64>,
+    abort_reads: Vec<(u8, u16, u8)>,
     abort_write_once: Option<(u8, u16, u8)>,
     ignore_write_once: Option<(u8, u16, u8)>,
     suppress_tool_reply: Option<(u16, bool, tokio::sync::oneshot::Sender<usize>)>,
@@ -36,6 +38,30 @@ struct Plant {
     suppress_position_for: Option<u8>,
 }
 impl Plant {
+    /// Identity-bound calibration with factor 1 and optional asymmetric static friction.
+    fn set_factory_calibration(&mut self, id: u8, with_friction: bool) {
+        let identity = hex_motor::types::MotorIdentity {
+            node_id: id,
+            vendor_id: VENDOR_ID,
+            product_code: PRODUCT_CODE_4342,
+            revision_number: u32::from(id),
+            serial_number: u32::from(id),
+            product_name: None,
+        };
+        let mut words = [0x0106_0000, 1, 0, 0x3800, 0, 0, 0];
+        if with_friction {
+            words[4] = 0x3400_3000; // -0.75 / +0.5 raw N·m
+            words[5] = 0x2800_2800; // 0.25 raw N·m in both directions
+            words[6] = 0x5c80_3800; // 25 °C, 1 rad/s
+        }
+        words[0] |= u32::from(factory_crc16(&identity, &words));
+        self.od.insert((id, 0x4001, 0), vec![7]);
+        for (i, word) in words.into_iter().enumerate() {
+            self.od
+                .insert((id, 0x4001, i as u8 + 1), word.to_le_bytes().to_vec());
+        }
+    }
+
     fn assert_shared_pdo_slot(&self, id: u8, slot: u8, total: u8, host: u8) {
         for recipe in [
             compressed_mit_rpdo1_recipe(slot, total, host).unwrap(),
@@ -84,6 +110,7 @@ impl Bus {
                 mode: vec![0; nodes.len()],
                 rev: vec![0.; nodes.len()],
                 velocity: vec![0.; nodes.len()],
+                abort_reads: Vec::new(),
                 abort_write_once: None,
                 ignore_write_once: None,
                 suppress_tool_reply: None,
@@ -220,7 +247,13 @@ impl CanBus for Bus {
                 let sub = b[3];
                 let mut reply = [0u8; 8];
                 reply[1..4].copy_from_slice(&b[1..4]);
-                if b[0] == 0x40 {
+                if b[0] == 0x40 && p.abort_reads.contains(&(id, idx, sub)) {
+                    reply[0] = 0x80;
+                    reply[4..8].copy_from_slice(&0x0800_0020u32.to_le_bytes());
+                } else if b[0] == 0x40 && idx == 0x4001 && !p.od.contains_key(&(id, idx, sub)) {
+                    reply[0] = 0x80;
+                    reply[4..8].copy_from_slice(&0x0602_0000u32.to_le_bytes());
+                } else if b[0] == 0x40 {
                     let data = match (idx, sub) {
                         (0x1018, 1) => VENDOR_ID.to_le_bytes().to_vec(),
                         (0x1018, 2) => PRODUCT_CODE_4342.to_le_bytes().to_vec(),
@@ -274,6 +307,107 @@ fn config() -> BusConfig {
     let mut c = BusConfig::firefly_y6(Some(15));
     c.arm_nodes = vec![1, 2];
     c
+}
+
+#[tokio::test]
+async fn commissioning_caches_arm_calibration_by_node_and_refreshes_complete_results() {
+    let bus = Bus::new();
+    bus.plant.lock().unwrap().set_factory_calibration(1, true);
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = config();
+    cfg.arm_nodes.reverse();
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    assert!(hw.cached_factory_calibration(1).is_err());
+    hw.initialize().await.unwrap();
+
+    let before = bus.plant.lock().unwrap().tx.len();
+    let friction_group = |c: &MeowFactoryCalibration| c.valid().unwrap().friction;
+    let friction = friction_group(hw.cached_factory_calibration(1).unwrap()).unwrap();
+    assert_eq!(
+        (friction.static_pos_raw_nm, friction.static_neg_raw_nm),
+        (0.5, 0.75)
+    );
+    assert!(matches!(
+        hw.cached_factory_calibration(2).unwrap(),
+        MeowFactoryCalibration::Missing {
+            reason: FactoryDataError::ObjectAbsent,
+            ..
+        }
+    ));
+    assert!(hw.cached_factory_calibration(15).is_err());
+    {
+        let mut p = bus.plant.lock().unwrap();
+        p.assert_only_heartbeats_since(before);
+        assert!(
+            !p.tx
+                .iter()
+                .any(|f| f.id().raw() == 0x60f && f.data()[1..3] == [1, 0x40])
+        );
+        p.set_factory_calibration(1, false);
+    }
+    assert!(friction_group(&hw.factory_calibration(1).await.unwrap()).is_none());
+    assert_eq!(
+        friction_group(hw.cached_factory_calibration(1).unwrap()),
+        Some(friction)
+    );
+    assert!(friction_group(hw.refresh_factory_calibration(1).await.unwrap()).is_none());
+
+    bus.plant
+        .lock()
+        .unwrap()
+        .od
+        .insert((1, 0x4001, 2), vec![0; 4]);
+    hw.initialize().await.unwrap();
+    assert!(matches!(
+        hw.cached_factory_calibration(1).unwrap(),
+        MeowFactoryCalibration::Missing {
+            reason: FactoryDataError::CrcMismatch { .. },
+            ..
+        }
+    ));
+    // A motor bootup invalidates the cached record even if the same ID resumes heartbeats.
+    bus.inject(0x701, &[0], false);
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while hw.cached_factory_calibration(1).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(hw.refresh_factory_calibration(1).await.is_err());
+    source.abort();
+}
+
+#[tokio::test]
+async fn calibration_transport_errors_invalidate_the_whole_session_until_retry() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), config()).unwrap();
+    hw.initialize().await.unwrap();
+    {
+        let mut p = bus.plant.lock().unwrap();
+        p.set_factory_calibration(1, true);
+        p.abort_reads = vec![(1, 0x4001, 2), (2, 0x4001, 0)];
+    }
+    let Err(hex_arm::Error::Batch(errors)) = hw.initialize().await else {
+        panic!("expected both calibration SDO errors");
+    };
+    assert_eq!(errors.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2]);
+    for id in [1, 2] {
+        assert!(hw.cached_factory_calibration(id).is_err());
+    }
+    assert!(hw.enable_hold(common::arm(), axes()).await.is_err());
+    bus.plant.lock().unwrap().abort_reads.clear();
+    hw.initialize().await.unwrap();
+    assert!(
+        hw.cached_factory_calibration(1)
+            .unwrap()
+            .valid()
+            .unwrap()
+            .friction
+            .is_some()
+    );
+    source.abort();
 }
 
 #[tokio::test]
@@ -468,6 +602,114 @@ fn axes() -> Vec<AxisControl> {
             kd_nm_s_per_rad: 0.1,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn trajectory_breakaway_reaches_the_wire_in_motor_units_and_respects_feedforward_limits() {
+    use hex_arm::hardware::FrictionOptions;
+
+    let bus = Bus::new();
+    bus.plant.lock().unwrap().set_factory_calibration(1, true);
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = config();
+    cfg.profile = PdoProfile::from_event_timer_ms(20).unwrap();
+    let map = cfg.mapping;
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut servo = hw
+        .enable_hold_limited(common::arm(), axes(), &[0.4, 4.])
+        .await
+        .unwrap();
+    servo.set_gravity_scale(&[0., 0.]).unwrap();
+    servo
+        .set_friction_options(
+            1,
+            FrictionOptions {
+                scale: 1.,
+                ramp_time: Duration::from_millis(1),
+                max_assist_time: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before = bus.plant.lock().unwrap().tx.len();
+    let period = Duration::from_millis(4);
+    let limits = [AxisLimits {
+        velocity: 1.,
+        acceleration: 2.,
+        jerk: 20.,
+    }; 2];
+    let check_torque = |expected_raw: [f32; 2]| {
+        let p = bus.plant.lock().unwrap();
+        let frame = p.tx.iter().rev().find(|f| f.id().raw() == 0x18a).unwrap();
+        for (lane, torque) in frame.data().chunks_exact(8).zip(expected_raw) {
+            let bytes = CompressedMitTarget {
+                torque,
+                ..CompressedMitTarget::ZERO
+            }
+            .to_le_bytes(&map);
+            let torque_code = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) & 0xfff;
+            assert_eq!(torque_code(lane), torque_code(&bytes));
+        }
+    };
+    // Node 1 reverses the joint direction and uses two raw N·m per physical N·m.
+    for (goal, expected_raw) in [(0.15, -0.75), (-0.15, 0.5)] {
+        servo.move_joints(&[goal, 0.15], &limits).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let report = servo.tick().await.unwrap();
+                if servo.commanded_friction_nm()[0] == -expected_raw / 2. {
+                    break report;
+                }
+                assert!(
+                    !report.at_trajectory_end,
+                    "missing breakaway assist toward {goal}"
+                );
+                tokio::time::sleep(period).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.commanded_gravity_nm, [0., 0.]);
+        assert_eq!(servo.commanded_friction_nm(), &[-expected_raw / 2., 0.]);
+        assert_eq!(
+            servo.commanded_feedforward_nm(),
+            servo.commanded_friction_nm()
+        );
+        check_torque([expected_raw as f32, 0.]);
+
+        if goal > 0. {
+            servo.stop(&limits).unwrap();
+            servo.tick().await.unwrap();
+            assert_eq!(servo.commanded_friction_nm(), &[0., 0.]);
+            check_torque([0., 0.]);
+        } else {
+            // Negative gravity leaves only 0.05 N·m of room for the negative assist.
+            servo
+                .set_gravity_scale(&[-0.35 / report.requested_gravity_nm[0], 0.])
+                .unwrap();
+            let saturated = servo.tick().await.unwrap();
+            assert!((saturated.commanded_gravity_nm[0] + 0.35).abs() < 1e-10);
+            assert!((servo.commanded_friction_nm()[0] + 0.05).abs() < 1e-10);
+            assert_eq!(servo.commanded_feedforward_nm(), &[-0.4, 0.]);
+            check_torque([0.8, 0.]);
+        }
+        servo
+            .run_until(period, |r| r.at_trajectory_end)
+            .await
+            .unwrap();
+        assert_eq!(servo.commanded_friction_nm(), &[0., 0.]);
+        let held = servo.tick().await.unwrap();
+        assert!(held.at_trajectory_end);
+        assert_eq!(servo.commanded_friction_nm(), &[0., 0.]);
+        check_torque([(-2. * held.commanded_gravity_nm[0]) as f32, 0.]);
+    }
+    assert!(
+        bus.plant.lock().unwrap().tx[before..]
+            .iter()
+            .all(|f| matches!(f.id().raw(), 0x18a | 0x70a))
+    );
+    source.abort();
 }
 
 #[tokio::test]
@@ -761,6 +1003,125 @@ async fn batch_init_arm_servo_and_error_paths_preserve_drive_modes() {
     assert_eq!(p.mode, [4, 4, 0]);
 }
 
+#[tokio::test]
+async fn hand_guiding_uses_fresh_joint_intent_zero_stiffness_and_directional_raw_torque() {
+    use hex_arm::hardware::{FrictionOptions, HandGuidingSource};
+    use std::{f64::consts::TAU, time::Instant};
+
+    let bus = Bus::new();
+    for id in [1, 2] {
+        bus.plant.lock().unwrap().set_factory_calibration(id, true);
+    }
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = config();
+    cfg.profile = PdoProfile::from_event_timer_ms(40).unwrap();
+    let map = cfg.mapping;
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut servo = hw
+        .enable_hand_guiding_with_gravity_scale(common::arm(), axes(), &[0.; 2])
+        .await
+        .unwrap();
+    let options = FrictionOptions {
+        scale: 1.,
+        ramp_time: Duration::from_millis(1),
+        position_deadband_rad: 0.0001,
+        ..FrictionOptions::default()
+    };
+    for id in [1, 2] {
+        servo.set_friction_options(id, options).unwrap();
+    }
+    let initial = servo.tick().await.unwrap();
+    assert!(!initial.has_endpoint_feedback);
+    assert_eq!(servo.commanded_friction_nm(), [0., 0.]);
+    let limits = [AxisLimits {
+        velocity: 0.5,
+        acceleration: 1.,
+        jerk: 4.,
+    }; 2];
+    assert!(servo.move_joints(&[0.2; 2], &limits).is_err());
+    assert!(
+        servo
+            .set_external_joint_torques(Instant::now(), &[1.; 2])
+            .is_err()
+    );
+    servo
+        .set_hand_guiding_source(HandGuidingSource::ExternalTorque)
+        .unwrap();
+    assert!(
+        servo
+            .set_external_joint_torques(Instant::now(), &[1.])
+            .is_err()
+    );
+    assert!(
+        servo
+            .set_external_joint_torques(Instant::now(), &[f64::NAN; 2])
+            .is_err()
+    );
+
+    // Positive shoulder intent uses negative motor calibration. The elbow
+    // is at its lower joint limit, so outward assistance must remain zero.
+    let wire = |torque: f32, factor: f64| {
+        CompressedMitTarget {
+            torque,
+            kd: (0.1 * factor * TAU) as f32,
+            ..CompressedMitTarget::ZERO
+        }
+        .to_le_bytes(&map)
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            servo
+                .set_external_joint_torques(Instant::now(), &[1., -1.])
+                .unwrap();
+            let report = servo.tick().await.unwrap();
+            assert_eq!(report.commanded_gravity_nm, [0.; 2]);
+            assert_eq!(servo.commanded_friction_nm()[1], 0.);
+            if servo.commanded_friction_nm()[0] == 0.375 {
+                assert_eq!(servo.commanded_feedforward_nm(), [0.375, 0.]);
+                let p = bus.plant.lock().unwrap();
+                let last = p.tx.iter().rfind(|f| f.id().raw() == 0x18a).unwrap();
+                assert_eq!(last.data()[..8], wire(-0.75, 2.));
+                assert_eq!(last.data()[8..], wire(0., 1.));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The input expires while the encoders and servo loop are still healthy.
+    tokio::time::sleep(options.external_torque_max_age + Duration::from_millis(2)).await;
+    servo.tick().await.unwrap();
+    assert_eq!(servo.commanded_friction_nm(), [0., 0.]);
+
+    servo
+        .set_hand_guiding_source(HandGuidingSource::EncoderMotion)
+        .unwrap();
+    servo.tick().await.unwrap();
+    bus.plant.lock().unwrap().velocity[0] = 0.03 / TAU;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            servo.tick().await.unwrap();
+            if servo.commanded_friction_nm()[0] < 0. {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    bus.plant.lock().unwrap().velocity[0] = 0.;
+    servo
+        .run_until(Duration::from_millis(4), |r| {
+            r.measured_velocity_rad_s[0] == Some(0.)
+        })
+        .await
+        .unwrap();
+    assert_eq!(servo.commanded_friction_nm(), [0., 0.]);
+    source.abort();
+}
+
 fn six_axis_description() -> hex_arm::Description {
     let mut xml = String::from(r#"<robot name="firefly_y6"><link name="base_link"/>"#);
     let mut parent = String::from("base_link");
@@ -1047,6 +1408,36 @@ fn gp80_fixture() -> (BusConfig, hex_arm::ToolModel) {
     )
     .unwrap();
     (cfg, gripper)
+}
+
+#[tokio::test]
+async fn gripper_rejects_excessive_torque_before_sending_commands() {
+    use hex_arm::hardware::{GripperLimits, GripperTarget};
+    let bus = Bus::new();
+    let (cfg, gripper) = gp80_fixture();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
+    hw.initialize().await.unwrap();
+    let mut arm = common::arm();
+    arm.set_tool(Some(gripper));
+    let mut servo = hw.enable_hold(arm, axes()).await.unwrap();
+
+    let before = bus.plant.lock().unwrap().tx.len();
+    let limits = GripperLimits {
+        width_speed_m_s: 0.1,
+        width_acceleration_m_s2: 0.2,
+        max_torque_permille: 1001,
+    };
+    let error = servo
+        .command_gripper(GripperTarget::Open, limits, Duration::from_millis(4))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, hex_arm::Error::Invalid(reason) if reason.contains("1001")));
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
+    source.abort();
 }
 
 #[tokio::test]
