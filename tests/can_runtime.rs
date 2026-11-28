@@ -1392,8 +1392,10 @@ async fn loaded_firefly_executes_a_tcp_line_over_can() {
     use hex_arm::hardware::{GoalTolerance, ToolEncoder};
     use hex_arm::{ArmModel, Description, Isometry3, LinearOptions, ToolModel};
     let products = std::path::PathBuf::from(std::env::var_os("HEX_ARM_PRODUCTS").unwrap());
+    let mut model =
+        ArmModel::new(Description::from_product_dir(products.join("firefly_y6")).unwrap()).unwrap();
+    let q = common::firefly_configuration(&model);
     let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6, 15]);
-    let q = [0.1, -0.5, 1.2, 0.1, -0.2, 0.2];
     {
         let mut p = bus.plant.lock().unwrap();
         for (i, x) in q.iter().enumerate() {
@@ -1410,8 +1412,6 @@ async fn loaded_firefly_executes_a_tcp_line_over_can() {
     });
     let mut hw = ArmBus::new(bus, cfg).unwrap();
     hw.initialize().await.unwrap();
-    let mut model =
-        ArmModel::new(Description::from_product_dir(products.join("firefly_y6")).unwrap()).unwrap();
     model.set_tool(Some(
         ToolModel::gp80(products.join("gp80"), Isometry3::identity(), 0.).unwrap(),
     ));

@@ -1,4 +1,5 @@
 //! Product regressions use the canonical product directories supplied by the caller.
+mod common;
 use hex_arm::{
     ArmModel, AxisLimits, CartesianTarget, Description, IkOptions, Isometry3, JointState,
     LinearOptions, Point3, ToolModel, Vector3, nalgebra::UnitQuaternion,
@@ -7,11 +8,9 @@ use std::path::PathBuf;
 
 fn products() -> PathBuf {
     std::env::var_os("HEX_ARM_PRODUCTS")
-        .expect("set HEX_ARM_PRODUCTS to hex-descriptions/products")
+        .expect("set HEX_ARM_PRODUCTS to meow-descriptions/products")
         .into()
 }
-
-const Q: [f64; 6] = [0.1, -0.5, 1.2, 0.1, -0.2, 0.2];
 
 #[test]
 #[ignore = "requires HEX_ARM_PRODUCTS with Firefly Y6 and GP80 product descriptions"]
@@ -19,8 +18,9 @@ fn gp80_opening_changes_gravity_and_unmount_restores_the_bare_arm() {
     let dir = products();
     let mut arm =
         ArmModel::new(Description::from_product_dir(dir.join("firefly_y6")).unwrap()).unwrap();
+    let q = common::firefly_configuration(&arm);
     arm.set_gravity(Vector3::new(1.4, -2., -9.4)).unwrap();
-    let bare = arm.gravity_effort(&Q).unwrap();
+    let bare = arm.gravity_effort(&q).unwrap();
 
     arm.set_tool(Some(
         ToolModel::gp80(dir.join("gp80"), Isometry3::identity(), 0.).unwrap(),
@@ -29,13 +29,13 @@ fn gp80_opening_changes_gravity_and_unmount_restores_the_bare_arm() {
     assert_eq!(arm.tcp_name(), "tcp");
     arm.set_payload(0.25, Point3::new(0.02, -0.01, 0.03))
         .unwrap();
-    let closed = arm.gravity_effort(&Q).unwrap();
+    let closed = arm.gravity_effort(&q).unwrap();
     arm.tool_mut().unwrap().set_positions(&[0.03825]).unwrap();
-    assert_ne!(arm.gravity_effort(&Q).unwrap(), closed);
+    assert_ne!(arm.gravity_effort(&q).unwrap(), closed);
 
     arm.set_tool(None);
     assert_eq!(arm.tcp_name(), "link_6");
-    assert_eq!(arm.gravity_effort(&Q).unwrap(), bare);
+    assert_eq!(arm.gravity_effort(&q).unwrap(), bare);
 }
 
 #[test]
@@ -44,12 +44,13 @@ fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
     let dir = products();
     let mut arm =
         ArmModel::new(Description::from_product_dir(dir.join("firefly_y6")).unwrap()).unwrap();
+    let q = common::firefly_configuration(&arm);
     let limits = [AxisLimits {
         velocity: 0.5,
         acceleration: 1.,
         jerk: 4.,
     }; 6];
-    let start = JointState::at_rest(&Q);
+    let start = JointState::at_rest(&q);
     let options = LinearOptions::default();
     let mount = Isometry3::identity();
     let gr80 = ToolModel::gr80(dir.join("gr80"), mount, 0.3).unwrap();
@@ -65,7 +66,7 @@ fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
     ] {
         arm.set_tool(tool);
         assert_eq!(arm.dof(), 6);
-        let initial = arm.tcp_pose(&Q).unwrap();
+        let initial = arm.tcp_pose(&q).unwrap();
         for (distance, angle) in [(0.025, 0.), (0., 0.12), (0.025, 0.06), (0., 0.)] {
             let mut target = initial;
             target.translation.x += distance;

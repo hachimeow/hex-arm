@@ -2,7 +2,7 @@
 
 面向上层 Rust 应用的 Firefly Y6 机械臂驱动。应用可直接调用关节运动、TCP 点到点或直线运动、重力补偿保持，以及 GP80 平行夹爪和 GR80 旋转夹爪的开合。离线使用 `ArmModel` 规划，连接 Meow Motor 时通过 `ArmBus` 和 `Servo` 执行。每个控制周期按实测关节姿态和当前工具负载计算重力前馈，电机执行 MIT 位置与速度反馈控制。
 
-产品测试使用 Firefly Y6 v1.1.0、GP80 v0.2.0 和 GR80 v0.0.1 的 URDF，验证裸臂和带夹爪时的 TCP 点到点与直线规划。内存 CAN 测试覆盖六轴运动和夹爪开合。当前 Rust 驱动在实体机械臂上的带载运动仍待标定和验收。
+产品测试使用 Firefly Y6 v2.0.0、GP80 v0.2.0 和 GR80 v0.0.1 的 URDF，验证裸臂和带夹爪时的 TCP 点到点与直线规划。内存 CAN 测试覆盖六轴运动和夹爪开合。当前 Rust 驱动在实体机械臂上的带载运动仍待标定和验收。
 
 ## 架构与数据流
 
@@ -69,7 +69,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 电机驱动从 crates.io 解析并由 Cargo.lock 固定；构建不要求同级 `../hex-motor` 源码。离线规划直接调用同步 Rust 接口。真机应用另外选择实现 `CanBus` 的后端，将其作为 `Arc<dyn CanBus>` 传给 `ArmBus::new`。
 
-产品描述可放在任意路径。`Description::from_product_dir` 读取产品目录下的 `model.yaml`。以 `hex-descriptions/products/firefly_y6` 为例，本库使用以下四个字段，`urdf` 路径相对于该产品目录。
+产品描述可放在任意路径。`Description::from_product_dir` 读取产品目录下的 `model.yaml`。以 `meow-descriptions/products/firefly_y6` 为例，本库使用以下四个字段，`urdf` 路径相对于该产品目录。
 
 ```yaml
 urdf: urdf/xpkg_urdf_firefly_y6.urdf
@@ -117,14 +117,14 @@ use hex_arm::{ArmModel, AxisLimits, CartesianTarget, Description, IkOptions,
               Isometry3, JointState, Point3, ToolModel};
 
 fn main() -> hex_arm::Result<()> {
-    let products = std::path::Path::new("../hex-descriptions/products");
+    let products = std::path::Path::new("../meow-descriptions/products");
     let mut arm = ArmModel::new(Description::from_product_dir(products.join("firefly_y6"))?)?;
     let gp80 = ToolModel::gp80(products.join("gp80"), Isometry3::identity(), 0.030)?;
     arm.set_tool(Some(gp80));
     // 如已抓取工件，其质心以当前 TCP 为原点。
     arm.set_payload(0.2, Point3::new(0.0, 0.0, 0.03))?;
 
-    let start = JointState::at_rest(&[0.1, -0.5, 1.2, 0.1, -0.2, 0.2]);
+    let start = JointState::at_rest(&[0.1, -0.5, -0.37, 0.1, -0.2, 0.2]);
     let mut xyz = Point3::from(arm.tcp_pose(&start.position)?.translation.vector);
     xyz.x += 0.025;
     let limits = vec![AxisLimits { velocity: 0.5, acceleration: 1.0, jerk: 4.0 }; arm.dof()];
@@ -184,7 +184,7 @@ async fn prepare(joint_units_per_rev: f64, joint_at_encoder_zero: f64)
 
 ### 关节标定与使能
 
-CAN 伺服要求主臂采用转动关节，每个关节与一个电机输出轴一一对应。`AxisControl` 将 URDF 关节名绑定到节点 ID，顺序须与模型和 `BusConfig::arm_nodes` 一致。位置换算为 `q_rad = zero_offset_rad + direction × 2π × encoder_rev`，其中 `direction` 取 +1 或 −1。关节方向、零偏和基座安装方向须取自实际安装。Firefly Y6 v1.1.0 的描述清单记录了第三轴的模型零点差异，可用已知姿态和同一时刻读取的编码器值反算每个零偏。
+CAN 伺服要求主臂采用转动关节，每个关节与一个电机输出轴一一对应。`AxisControl` 将 URDF 关节名绑定到节点 ID，顺序须与模型和 `BusConfig::arm_nodes` 一致。位置换算为 `q_rad = zero_offset_rad + direction × 2π × encoder_rev`，其中 `direction` 取 +1 或 −1。关节方向、零偏和基座安装方向须取自实际安装。Firefly Y6 v2.0.0 将第三轴模型原点转 90°，默认主机 J3 零偏为 0；不能再叠加旧 1.x 使用的 π/2。该坐标约定将电机单圈 ±0.5 Rev 的跨界点移出折叠工作区，避免首次读取之前跨界造成歧义。可用已知姿态和同一时刻读取的编码器值反算安装零偏。
 
 Kp 的输入单位为 N·m/rad，Kd 为 N·m·s/rad。`raw_nm_per_nm` 是实际力矩到驱动器原始力矩单位的比例，可通过 `ArmBus::factory_calibration` 读取设备提供的标定数据。通用 `ArmBus::enable_hold` 使用调用方传入的增益和标定。`enable_hold_limited` 还接受每轴实测工况适用的重力前馈上限（N·m），同时作用于首帧和后续保持与运动。带夹爪或工件时可用这个入口配置各轴限幅。
 
@@ -338,14 +338,14 @@ cargo test --locked
 要运行产品模型回归测试，将 `HEX_ARM_PRODUCTS` 指向含有 `firefly_y6`、`gp80` 和 `gr80` 的产品描述目录。
 
 ```bash
-export HEX_ARM_PRODUCTS=../hex-descriptions/products
+export HEX_ARM_PRODUCTS=../meow-descriptions/products
 cargo test --locked -- --include-ignored
 ```
 
 离线规划示例读取外部产品描述。将 `products` 设为本机的实际路径，可分别检查裸臂、GP80 和 GR80 的轨迹时长、关节终点、TCP 位姿残差和起点重力矩。
 
 ```bash
-products=../hex-descriptions/products
+products=../meow-descriptions/products
 cargo run --locked --example plan -- "$products/firefly_y6"
 cargo run --locked --example plan -- "$products/firefly_y6" "$products/gp80"
 cargo run --locked --example plan -- "$products/firefly_y6" "$products/gr80"
