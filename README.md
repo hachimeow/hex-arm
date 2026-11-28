@@ -29,7 +29,7 @@
 | `serde` 1、`serde_yaml` 0.9 | 用 `Deserialize` 从产品清单读取模型路径、根连杆、末端连杆和关节顺序。 |
 | `nalgebra` 0.34 | 用刚体变换和单位四元数表示位姿，用动态矩阵构造雅可比并求解逆运动学。库根也导出 `Isometry3`、`Point3` 和 `Vector3`。 |
 | `rsruckig` 3.1 | 用 Ruckig 按模型的实际轴数计算受速度、加速度和跃度约束的连续时间轨迹。 |
-| `hex-motor`，路径 `../hex-motor` | 提供 `MeowMotorManager`、CANopen 节点识别与配置、反馈解码和压缩 MIT 命令编码。锁文件记录的版本为 0.3.2。 |
+| `hex-motor` 0.3.3 | 提供 `MeowMotorManager`、CANopen 节点识别与配置、反馈解码和压缩 MIT 命令编码。与 GUI 共用 crates.io 发布的 0.3.3，避免混用路径版和 registry 版驱动。 |
 | `can-transport` 0.1.4 | 提供 `CanBus` 接口、总线能力查询和 CAN/CAN FD 帧。Linux 调试示例通过它的 `socketcan` 后端打开接口。 |
 | `tokio` 1、`futures` 0.3 | Tokio 提供异步运行时、超时和伺服定时器。`futures::future::join_all` 用于并发预检或失能多个节点。 |
 | `thiserror` 2 | 将 URDF、清单、运动学、轨迹、电机和总线错误统一为 `hex_arm::Error`，批量操作可保留逐节点失败原因。 |
@@ -67,7 +67,7 @@ can-transport = { version = "0.1.4", features = ["socketcan"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
-按当前 Cargo 配置，构建时需要同级目录 `../hex-motor`。离线规划直接调用同步 Rust 接口。真机应用另外选择实现 `CanBus` 的后端，将其作为 `Arc<dyn CanBus>` 传给 `ArmBus::new`。
+电机驱动从 crates.io 解析并由 Cargo.lock 固定；构建不要求同级 `../hex-motor` 源码。离线规划直接调用同步 Rust 接口。真机应用另外选择实现 `CanBus` 的后端，将其作为 `Arc<dyn CanBus>` 传给 `ArmBus::new`。
 
 产品描述可放在任意路径。`Description::from_product_dir` 读取产品目录下的 `model.yaml`。以 `hex-descriptions/products/firefly_y6` 为例，本库使用以下四个字段，`urdf` 路径相对于该产品目录。
 
@@ -117,7 +117,7 @@ use hex_arm::{ArmModel, AxisLimits, CartesianTarget, Description, IkOptions,
               Isometry3, JointState, Point3, ToolModel};
 
 fn main() -> hex_arm::Result<()> {
-    let products = std::path::Path::new("../../git_clone/hex-descriptions/products");
+    let products = std::path::Path::new("../hex-descriptions/products");
     let mut arm = ArmModel::new(Description::from_product_dir(products.join("firefly_y6"))?)?;
     let gp80 = ToolModel::gp80(products.join("gp80"), Isometry3::identity(), 0.030)?;
     arm.set_tool(Some(gp80));
@@ -338,14 +338,14 @@ cargo test --locked
 要运行产品模型回归测试，将 `HEX_ARM_PRODUCTS` 指向含有 `firefly_y6`、`gp80` 和 `gr80` 的产品描述目录。
 
 ```bash
-export HEX_ARM_PRODUCTS=/home/kk/kk_data/git_clone/hex-descriptions/products
+export HEX_ARM_PRODUCTS=../hex-descriptions/products
 cargo test --locked -- --include-ignored
 ```
 
 离线规划示例读取外部产品描述。将 `products` 设为本机的实际路径，可分别检查裸臂、GP80 和 GR80 的轨迹时长、关节终点、TCP 位姿残差和起点重力矩。
 
 ```bash
-products=../../git_clone/hex-descriptions/products
+products=../hex-descriptions/products
 cargo run --locked --example plan -- "$products/firefly_y6"
 cargo run --locked --example plan -- "$products/firefly_y6" "$products/gp80"
 cargo run --locked --example plan -- "$products/firefly_y6" "$products/gr80"

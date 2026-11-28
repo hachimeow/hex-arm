@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "URDF-based arm kinematics, trajectory generation and Meow Motor CAN control"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/hachimeow/hex-arm"
 
 [dependencies]
 hex-arm-dynamics = "0.1.1"
@@ -14,7 +15,7 @@ rsruckig = "3.1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 thiserror = "2"
-hex-motor = { path = "../hex-motor" }
+hex-motor = "0.3.3"
 can-transport = "0.1.4"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 futures = "0.3"

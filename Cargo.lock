@@ -393,7 +393,9 @@ dependencies = [
 
 [[package]]
 name = "hex-motor"
-version = "0.3.2"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06b0424a5da0aee26e6b02e2c642dcaa05f7c98a8b8db23afcd70c49b6b3f866"
 dependencies = [
  "arc-swap",
  "async-trait",
