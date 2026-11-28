@@ -1,5 +1,6 @@
 //! Product regressions use the canonical product directories supplied by the caller.
-mod common;
+#[path = "common/firefly.rs"]
+mod firefly;
 use hex_arm::{
     ArmModel, AxisLimits, CartesianTarget, Description, IkOptions, Isometry3, JointState,
     LinearOptions, Point3, ToolModel, Vector3, nalgebra::UnitQuaternion,
@@ -18,7 +19,7 @@ fn gp80_opening_changes_gravity_and_unmount_restores_the_bare_arm() {
     let dir = products();
     let mut arm =
         ArmModel::new(Description::from_product_dir(dir.join("firefly_y6")).unwrap()).unwrap();
-    let q = common::firefly_configuration(&arm);
+    let q = firefly::configuration(&arm);
     arm.set_gravity(Vector3::new(1.4, -2., -9.4)).unwrap();
     let bare = arm.gravity_effort(&q).unwrap();
 
@@ -44,7 +45,7 @@ fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
     let dir = products();
     let mut arm =
         ArmModel::new(Description::from_product_dir(dir.join("firefly_y6")).unwrap()).unwrap();
-    let q = common::firefly_configuration(&arm);
+    let q = firefly::configuration(&arm);
     let limits = [AxisLimits {
         velocity: 0.5,
         acceleration: 1.,

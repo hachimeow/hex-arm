@@ -1,5 +1,7 @@
 //! In-memory bus exercising the public hardware entry points without a CAN device.
 mod common;
+#[path = "common/firefly.rs"]
+mod firefly;
 use async_trait::async_trait;
 use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
 use hex_arm::{
@@ -1394,7 +1396,7 @@ async fn loaded_firefly_executes_a_tcp_line_over_can() {
     let products = std::path::PathBuf::from(std::env::var_os("HEX_ARM_PRODUCTS").unwrap());
     let mut model =
         ArmModel::new(Description::from_product_dir(products.join("firefly_y6")).unwrap()).unwrap();
-    let q = common::firefly_configuration(&model);
+    let q = firefly::configuration(&model);
     let bus = Bus::with_nodes(&[1, 2, 3, 4, 5, 6, 15]);
     {
         let mut p = bus.plant.lock().unwrap();
