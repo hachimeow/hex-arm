@@ -54,12 +54,16 @@ fn endpoint_and_linear_plans_for_bare_and_mounted_y6() {
     let start = JointState::at_rest(&q);
     let options = LinearOptions::default();
     let mount = Isometry3::identity();
-    let gr80 = ToolModel::gr80(dir.join("gr80"), mount, 0.3).unwrap();
+    let closed = ToolModel::closed_gripper(dir.join("gr80"), mount).unwrap();
+    let joint = &closed.joints()[0];
+    let midpoint = (joint.lower + joint.upper) / 2.;
+    let outside = joint.upper + 0.01;
+    let gr80 = ToolModel::gr80(dir.join("gr80"), mount, midpoint).unwrap();
     assert_eq!(gr80.joints()[0].name, "jaw_joint1");
-    assert_eq!(gr80.positions(), &[0.3]);
+    assert_eq!(gr80.positions(), &[midpoint]);
     assert!(ToolModel::gr80(dir.join("gp80"), mount, 0.).is_err());
     assert!(ToolModel::gp80(dir.join("gr80"), mount, 0.).is_err());
-    assert!(ToolModel::gr80(dir.join("gr80"), mount, 0.61).is_err());
+    assert!(ToolModel::gr80(dir.join("gr80"), mount, outside).is_err());
     for tool in [
         None,
         Some(ToolModel::gp80(dir.join("gp80"), mount, 0.04).unwrap()),
