@@ -1538,11 +1538,18 @@ async fn gp80_commands_use_independent_position_drive_and_measured_arrival() {
 
 #[tokio::test]
 async fn gr80_controls_the_rotary_jaw_in_radians() {
+    check_gr80_commands(-0.266, 0.0, -0.266).await;
+    check_gr80_commands(0.0, 0.6, 0.6).await;
+}
+
+async fn check_gr80_commands(lower: f64, upper: f64, expected_open: f64) {
     use hex_arm::hardware::{Gr80Limits, Gr80Target, GripperLimits, GripperTarget, ToolEncoder};
     use hex_arm::{Description, Error, Isometry3, ToolModel};
-    let xml = r#"<robot name="gr80"><link name="root"/><link name="jaw"/>
+    let xml = format!(
+        r#"<robot name="gr80"><link name="root"/><link name="jaw"/>
       <joint name="jaw_joint1" type="revolute"><parent link="root"/><child link="jaw"/>
-      <axis xyz="0 1 0"/><limit lower="0" upper="0.6" velocity="3" effort="10"/></joint></robot>"#;
+      <axis xyz="0 1 0"/><limit lower="{lower}" upper="{upper}" velocity="3" effort="10"/></joint></robot>"#
+    );
     let tool = |xml: &str| {
         ToolModel::new(
             Description::from_urdf(xml, "root", "jaw").unwrap(),
@@ -1554,19 +1561,20 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
     let period = Duration::from_millis(4);
     let bus = Bus::new();
     let mut cfg = config();
+    let offset = expected_open / 3.0;
     cfg.tool.as_mut().unwrap().encoder = Some(ToolEncoder {
         joint_index: 0,
         units_per_rev: -2.0,
-        offset: 0.2,
+        offset,
     });
     let source = tokio::spawn(bus.clone().feedback());
     let mut hw = ArmBus::new(bus.clone(), cfg).unwrap();
     hw.initialize().await.unwrap();
     let mut arm = common::arm();
-    arm.set_tool(Some(tool(xml)));
+    arm.set_tool(Some(tool(&xml)));
     let mut servo = hw.enable_hold(arm, axes()).await.unwrap();
-    assert_eq!(servo.model().tool().unwrap().positions(), &[0.2]);
-    assert_eq!(servo.gr80_state().unwrap().angle_rad, 0.2);
+    assert_eq!(servo.model().tool().unwrap().positions(), &[offset]);
+    assert_eq!(servo.gr80_state().unwrap().angle_rad, offset);
     assert!(servo.gripper_state().is_err());
     assert!(
         servo
@@ -1600,7 +1608,7 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
             .await
             .is_err()
     );
-    for angle in [-0.01, 0.61, f64::NAN] {
+    for angle in [lower - 0.01, upper + 0.01, f64::NAN] {
         assert!(
             servo
                 .command_gr80(Gr80Target::Angle(angle), limits, period)
@@ -1616,7 +1624,7 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
         .command_gr80(Gr80Target::Open, limits, period)
         .await
         .unwrap();
-    assert_eq!(open, 0.6);
+    assert_eq!(open, expected_open);
     {
         let plant = bus.plant.lock().unwrap();
         assert_eq!(plant.mode, [4, 4, 1]);
@@ -1624,7 +1632,7 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
         assert_eq!(plant.od[&(15, 0x4581, 0)], 1.5f32.to_le_bytes()); // 3 rad/s / 2 rad/rev
         assert_eq!(plant.od[&(15, 0x4583, 0)], 1f32.to_le_bytes());
         assert_eq!(plant.od[&(15, 0x4584, 0)], 1f32.to_le_bytes());
-        let raw = ((open - 0.2) / -2.0 * 16777216.).round() as i32;
+        let raw = ((open - offset) / -2.0 * 16777216.).round() as i32;
         assert_eq!(plant.od[&(15, 0x457a, 0)], raw.to_le_bytes());
     }
     assert!(matches!(
@@ -1634,8 +1642,8 @@ async fn gr80_controls_the_rotary_jaw_in_radians() {
     assert!(servo.set_tool(None).is_err());
     bus.plant.lock().unwrap().track_gripper = true;
     for (target, expected) in [
-        (Gr80Target::Open, 0.6),
-        (Gr80Target::Angle(0.35), 0.35),
+        (Gr80Target::Open, expected_open),
+        (Gr80Target::Angle(offset), offset),
         (Gr80Target::Closed, 0.),
     ] {
         let angle = servo.command_gr80(target, limits, period).await.unwrap();

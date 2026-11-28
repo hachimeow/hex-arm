@@ -229,10 +229,18 @@ impl Servo<'_> {
     ) -> Result<f64> {
         self.command_gripper_joint(
             GripperKind::Gr80,
-            |joint| match target {
-                Gr80Target::Open => joint.upper,
-                Gr80Target::Closed => joint.lower,
-                Gr80Target::Angle(angle) => angle,
+            |joint| {
+                // Current GR80 models open toward negative angles, older ones toward positive.
+                let (closed, open) = if joint.upper <= 0.0 {
+                    (joint.upper, joint.lower)
+                } else {
+                    (joint.lower, joint.upper)
+                };
+                match target {
+                    Gr80Target::Open => open,
+                    Gr80Target::Closed => closed,
+                    Gr80Target::Angle(angle) => angle,
+                }
             },
             limits.speed_rad_s,
             limits.acceleration_rad_s2,

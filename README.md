@@ -94,7 +94,7 @@ joint_names: [joint_1, joint_2, joint_3, joint_4, joint_5, joint_6]
 
 GP80 的 URDF 将抓取中心放在自身根坐标系的 +Z 方向 0.13 m。产品清单将此值标为待实测。GP80 的独立坐标 `finger_joint1` 是单侧位移，全闭为零，范围为 0 至 0.03825 m，开口变化为其两倍。另一指和齿轮的姿态来自 URDF 的 `mimic` 关系。安装 GP80 后，机械臂的逆解依然输出六个关节。
 
-GR80 从独立产品目录 `products/gr80` 加载。`ToolModel::gr80(directory, flange_to_root, angle_rad)` 的角度对应 `jaw_joint1`，0 rad 全闭，0.6 rad 全开。另一爪 `jaw_joint2` 镜像运动，`gear_joint` 按 URDF 的随动倍率旋转，均由工具模型计算。机械臂按六轴求解夹爪 TCP。GR80 v0.0.1 是试验模型，TCP 沿夹爪根坐标系 +Z 偏移 0.13 m，质量、质心和惯量均为占位值。
+GR80 从独立产品目录 `products/gr80` 加载。`ToolModel::gr80(directory, flange_to_root, angle_rad)` 的角度对应 `jaw_joint1`。新旧模型均在 0 rad 全闭，新模型在 −0.266 rad 全开，旧版正行程模型在 +0.6 rad 全开。另一爪 `jaw_joint2` 镜像运动，`gear_joint` 按 URDF 的随动倍率旋转，均由工具模型计算。机械臂按六轴求解夹爪 TCP。GR80 v0.0.1 是试验模型，TCP 沿夹爪根坐标系 +Z 偏移 0.13 m，质量、质心和惯量均为占位值。
 
 ### 正运动学与重力补偿
 
@@ -319,7 +319,7 @@ async fn approach_and_close(servo: &mut Servo<'_>, target: Isometry3<f64>,
 
 ### GR80 单爪角控制
 
-使能前按下面的例子挂接 GR80，再用已标定的工具节点执行开合。`Gr80Target::Open` 和 `Closed` 取 URDF 的上、下限，`Angle` 可指定中间角度。`Gr80Limits` 使用 rad/s、rad/s² 和电机转矩千分比。`gr80_state()` 返回实测角度、角速度、转矩千分比和模式。`wait_gr80` 以角度和角速度判断到位，超时返回 `Error::Gr80Timeout`。拆卸沿用 `disable_gripper`。
+使能前按下面的例子挂接 GR80，再用已标定的工具节点执行开合。`Gr80Target::Open` 和 `Closed` 按挂载模型的行程方向选择端点，`Angle` 可指定行程内的角度。`Gr80Limits` 使用 rad/s、rad/s² 和电机转矩千分比。`gr80_state()` 返回实测角度、角速度、转矩千分比和模式。`wait_gr80` 以角度和角速度判断到位，超时返回 `Error::Gr80Timeout`。拆卸沿用 `disable_gripper`。
 
 ```rust,no_run
 use std::{path::Path, time::Duration};
@@ -332,9 +332,9 @@ fn mount_gr80(arm: &mut ArmModel, products: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn set_jaw_angle(servo: &mut Servo<'_>, limits: Gr80Limits) -> Result<Gr80State> {
+async fn open_jaw(servo: &mut Servo<'_>, limits: Gr80Limits) -> Result<Gr80State> {
     let cycle = Duration::from_millis(4);
-    let target = servo.command_gr80(Gr80Target::Angle(0.3), limits, cycle).await?;
+    let target = servo.command_gr80(Gr80Target::Open, limits, cycle).await?;
     servo.wait_gr80(target, 0.005, 0.02, cycle, Duration::from_secs(3)).await
 }
 ```
