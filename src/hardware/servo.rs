@@ -337,19 +337,18 @@ pub fn feedback_model_positions(joints: &[JointSpec], measured_q: &[f64]) -> Res
     joints
         .iter()
         .zip(measured_q)
-        .map(|(joint, &q)| {
-            if !q.is_finite()
-                || q < joint.lower - FEEDBACK_LIMIT_TOLERANCE_RAD
-                || q > joint.upper + FEEDBACK_LIMIT_TOLERANCE_RAD
-            {
-                return Err(invalid(format!(
-                    "{} measured position {q} rad outside [{}, {}] rad (feedback tolerance {FEEDBACK_LIMIT_TOLERANCE_RAD} rad)",
-                    joint.name, joint.lower, joint.upper
-                )));
-            }
-            Ok(q.clamp(joint.lower, joint.upper))
-        })
+        .map(|(joint, &q)| feedback_model_position(joint, q, FEEDBACK_LIMIT_TOLERANCE_RAD))
         .collect()
+}
+
+pub(super) fn feedback_model_position(joint: &JointSpec, q: f64, tolerance: f64) -> Result<f64> {
+    if !q.is_finite() || q < joint.lower - tolerance || q > joint.upper + tolerance {
+        return Err(invalid(format!(
+            "{} measured position {q} rad outside [{}, {}] rad (feedback tolerance {tolerance} rad)",
+            joint.name, joint.lower, joint.upper
+        )));
+    }
+    Ok(q.clamp(joint.lower, joint.upper))
 }
 
 impl Servo<'_> {

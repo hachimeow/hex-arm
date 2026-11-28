@@ -209,8 +209,8 @@ impl ArmBus {
             .measurements
             .position
             .ok_or_else(|| node_error(node.node_id, "missing tool encoder feedback"))?;
-        let q = if let Some(kind) = tool.gripper_kind() {
-            encoder.gripper_position(rev, tool.gripper_joint(kind)?, node.node_id)?
+        let q = if tool.gripper_kind().is_some() {
+            encoder.gripper_positions(rev, tool, node.node_id)?.1
         } else {
             let q = encoder
                 .units_per_rev

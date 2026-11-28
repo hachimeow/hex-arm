@@ -50,6 +50,8 @@ pub struct Gr80Limits {
 #[derive(Debug, Clone, Copy)]
 pub struct Gr80State {
     pub angle_rad: f64,
+    /// Feedback projected onto the legal jaw stroke.
+    pub model_angle_rad: f64,
     pub velocity_rad_s: Option<f64>,
     pub torque_permille: Option<i16>,
     pub mode: MeowMotorLogic,
@@ -58,6 +60,7 @@ pub struct Gr80State {
 /// Feedback in the independent URDF joint's coordinates.
 struct JointFeedback {
     position: f64,
+    model_position: f64,
     velocity: Option<f64>,
     torque_permille: Option<i16>,
     mode: MeowMotorLogic,
@@ -76,6 +79,7 @@ impl JointFeedback {
     fn gr80(self) -> Gr80State {
         Gr80State {
             angle_rad: self.position,
+            model_angle_rad: self.model_position,
             velocity_rad_s: self.velocity,
             torque_permille: self.torque_permille,
             mode: self.mode,
@@ -84,24 +88,42 @@ impl JointFeedback {
 }
 
 impl ToolEncoder {
-    pub(super) fn gripper_position(
+    /// Return the reported joint position and the position used for kinematics.
+    pub fn gripper_positions(
+        self,
+        position: SignedQ8_24,
+        tool: &ToolModel,
+        node: u8,
+    ) -> Result<(f64, f64)> {
+        let kind = tool
+            .gripper_kind()
+            .ok_or_else(|| invalid("unknown gripper"))?;
+        self.project_gripper(position, tool.gripper_joint(kind)?, kind, node)
+    }
+
+    fn project_gripper(
         self,
         position: SignedQ8_24,
         joint: &JointSpec,
+        kind: GripperKind,
         node: u8,
-    ) -> Result<f64> {
+    ) -> Result<(f64, f64)> {
         let q = self
             .units_per_rev
             .mul_add(position.to_revolutions(), self.offset);
-        // One encoder count at an endpoint can round to the other side of the limit.
         let count = self.units_per_rev.abs() / (1_u32 << SignedQ8_24::FRACTIONAL_BITS) as f64;
-        if !q.is_finite() || q < joint.lower - count || q > joint.upper + count {
-            return Err(node_error(
-                node,
-                "gripper encoder outside the calibrated stroke",
-            ));
-        }
-        Ok(q.clamp(joint.lower, joint.upper))
+        let tolerance = match kind {
+            GripperKind::Gp80 => count,
+            GripperKind::Gr80 => 0.005_f64.max(count),
+        };
+        let model =
+            super::servo::feedback_model_position(joint, q, tolerance).map_err(|e| match kind {
+                GripperKind::Gp80 => {
+                    node_error(node, "gripper encoder outside the calibrated stroke")
+                }
+                GripperKind::Gr80 => node_error(node, e.to_string()),
+            })?;
+        Ok((if kind == GripperKind::Gr80 { q } else { model }, model))
     }
 }
 
@@ -151,8 +173,10 @@ impl Servo<'_> {
             .measurements
             .position
             .ok_or_else(|| node_error(node, "missing gripper position"))?;
+        let (position, model_position) = encoder.project_gripper(position, joint, kind, node)?;
         Ok(JointFeedback {
-            position: encoder.gripper_position(position, joint, node)?,
+            position,
+            model_position,
             velocity: state
                 .measurements
                 .velocity_rev_per_s
